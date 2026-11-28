@@ -36,6 +36,7 @@ class ExtractedItem(BaseModel):
 class ExtractedReceipt(BaseModel):
     items: List[ExtractedItem]
     service_fee_percent: float = Field(default=0.0)
+    currency: str = Field(default="AZN")
 
 
 class ReceiptItem(BaseModel):
@@ -72,6 +73,8 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
                 "Çekdəki yemək və içkiləri JSON kimi çıxar. "
+                "Çekdə valyuta göstərilibsə (məs: RUB, USD, EUR, TRY, AZN və ya ₽, $, €, ₼), onu currency sahəsinə ISO kodu kimi yaz (məs: RUB, USD, AZN); "
+                "əgər çekdə valyuta ümumiyyətlə göstərilməyibsə, currency='AZN' yaz. "
                 "Çoxlu porsiya varsa (məs: 'Düyü 4x20.00'), quantity=4, unit_price=5.00 (1 porsiya qiyməti) yaz. "
                 "'Cəmi', 'Subtotal', 'Vergi', 'Servis' sətirlərini items-ə salma; "
                 "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. id 1-dən başlasın."
@@ -84,6 +87,7 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
         ),
     )
     extracted = ExtractedReceipt.model_validate_json(response.text)
+    detected_currency = (extracted.currency or "").strip().upper() or "AZN"
     return ParsedReceipt(
         items=[
             ReceiptItem(
@@ -96,7 +100,7 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
             for i in extracted.items
         ],
         service_fee_percent=extracted.service_fee_percent,
-        currency="AZN",
+        currency=detected_currency,
     )
 
 
@@ -149,7 +153,7 @@ async def _process_dm_receipt(message: tg_types.Message, file_obj, mime_type: st
         for item in parsed.items:
             row_total = round(item.quantity * item.unit_price, 2)
             lines.append(
-                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} AZN"
+                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} {parsed.currency}"
             )
         if parsed.service_fee_percent > 0:
             lines.append(f"\n💼 Servis haqqı / ƏDV: {parsed.service_fee_percent}%")
@@ -247,6 +251,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
 
     items_map = {item.id: item for item in req.items}
     valid_names = list(dict.fromkeys([n.strip() for n in req.participants if n.strip()]))
+    active_currency = (req.currency or "AZN").strip().upper() or "AZN"
 
     tool_trace: List[str] = ["extract_receipt_items (tamamlandı)"]
     final_result: dict = {}
@@ -291,7 +296,8 @@ async def calculate_split_endpoint(req: CalculateRequest):
                         "total_portions": item.quantity,
                         "assigned_portions": assigned_per_item[item_id],
                         "remaining_portions": diff,
-                        "remaining_cost_azn": round(diff * item.unit_price, 2),
+                        "remaining_cost": round(diff * item.unit_price, 2),
+                        "currency": active_currency,
                     }
                 )
             elif diff < -0.001:
@@ -375,7 +381,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
         nonlocal final_result
         final_result = {
             "status": "success",
-            "currency": "AZN",
+            "currency": active_currency,
             "service_fee_percent": req.service_fee_percent,
             "grand_total": expected_grand_total,
             "people": people_results,
@@ -384,7 +390,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
         return final_result
 
     system_prompt = (
-        "Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. Bütün məbləğlər AZN (manat) ilə hesablanır.\n"
+        f"Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. Aktiv valyuta: {active_currency}.\n"
         "Sənə hər bir təam və onun yanındakı `assigned_to` xanasında yazılmış adlar siyahısı verilib.\n"
         "Fəaliyyət alqoritmin:\n"
         "1. Hər təam üçün `assigned_to` xanasını oxu:\n"
@@ -402,6 +408,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
 
     user_payload = json.dumps(
         {
+            "currency": active_currency,
             "participants": valid_names,
             "receipt_items": [i.model_dump() for i in req.items],
         },
