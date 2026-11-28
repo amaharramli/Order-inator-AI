@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Order-inator Mini App</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+        body { font-family: sans-serif; padding: 20px; }
+        .button { background: #0088cc; color: white; padding: 10px; border-radius: 5px; text-align: center; }
+    </style>
+</head>
+<body>
+    <h1>Order-inator</h1>
+    <div id="user-info"></div>
+    <div class="button" onclick="Telegram.WebApp.close()">Close App</div>
+    <script>
+        const tg = window.Telegram.WebApp;
+        tg.expand();
+        document.getElementById('user-info').innerText = `Hello, ${tg.initDataUnsafe.user?.first_name || 'Guest'}!`;
+    </script>
+</body>
+</html>
