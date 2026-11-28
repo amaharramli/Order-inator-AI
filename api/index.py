@@ -7,7 +7,7 @@ from aiogram.filters import CommandStart
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -106,9 +106,25 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
     return ParsedReceipt.model_validate_json(response.text)
 
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 async def serve_webapp():
-    return FileResponse(os.path.join(BASE_DIR, "templates", "index.html"))
+    for candidate in (
+        os.path.join(BASE_DIR, "templates", "index.html"),
+        os.path.join(os.getcwd(), "templates", "index.html"),
+    ):
+        if os.path.exists(candidate):
+            with open(candidate, "r", encoding="utf-8") as f:
+                return HTMLResponse(content=f.read())
+    raise HTTPException(status_code=500, detail="templates/index.html tapılmadı")
+
+
+@app.get("/api/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "gemini_configured": bool(GEMINI_API_KEY),
+        "bot_configured": bool(BOT_TOKEN),
+    }
 
 
 @app.post("/api/webhook")
