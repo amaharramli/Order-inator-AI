@@ -1,16 +1,21 @@
-async function compressImage(file, maxW = 800, quality = 0.7) {
-  const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  const scale = Math.min(1, maxW / bitmap.width);
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
-  return new File([blob], 'receipt.jpg', { type: 'image/jpeg' });
-}
+<script>
+  // 1. Добавьте эту функцию в ваш существующий <script>
+  async function compressImage(file, maxW = 800, quality = 0.7) {
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const scale = Math.min(1, maxW / bitmap.width);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
+    return new File([blob], 'receipt.jpg', { type: 'image/jpeg' });
+  }
 
-// при отправке:
-const small = await compressImage(file);
-const fd = new FormData();
-fd.append('file', small);
-const res = await fetch('/api/parse', { method: 'POST', body: fd });
+  // 2. Там, где у вас сейчас отправляется фото на /api/parse,
+  //    замените исходный file на сжатый:
+  //
+  //    const small = await compressImage(file);
+  //    const fd = new FormData();
+  //    fd.append('file', small);   // имя поля как у вас сейчас
+  //    const res = await fetch('/api/parse', { method: 'POST', body: fd });
+</script>
