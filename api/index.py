@@ -31,6 +31,7 @@ class ReceiptItem(BaseModel):
     name: str
     quantity: float = Field(default=1.0)
     unit_price: float
+    assigned_to: str = Field(default="")
 
 
 class ParsedReceipt(BaseModel):
@@ -39,16 +40,11 @@ class ParsedReceipt(BaseModel):
     currency: str = Field(default="AZN")
 
 
-class PersonOrder(BaseModel):
-    name: str
-    notes: str
-
-
 class CalculateRequest(BaseModel):
     items: List[ReceiptItem]
     service_fee_percent: float = 0.0
     currency: str = "AZN"
-    people: List[PersonOrder]
+    participants: List[str] = Field(default_factory=list)
     telegram_user_id: Optional[int] = None
 
 
@@ -57,27 +53,49 @@ class SendToChatRequest(BaseModel):
     summary_text: str
 
 
+def _generate_fast(contents, config_kwargs: dict):
+    try:
+        return client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                **config_kwargs,
+                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+            ),
+        )
+    except Exception as exc:
+        if "thinking" in str(exc).lower():
+            return client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        raise
+
+
 def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
+    response = _generate_fast(
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
-                "Bu çekdəki bütün yemək və içki mövqelərini çıxar. "
-                "Əgər yemək bir neçə dəfə sifariş edilibsə (məsələn, 'Düyü 4x20.00' və ya 'Düyü (4)'), "
-                "quantity=4 və unit_price=5.00 (BİR porsiyanın qiyməti) kimi göstər. "
-                "'Cəmi', 'Yekun', 'Subtotal', 'Vergi', 'Servis' sətirlərini items siyahısına daxil etmə — "
-                "əgər çekdə xidmət haqqı faizi (Servis haqqı / Service charge / ƏDV) varsa, "
-                "onu rəqəm kimi service_fee_percent sahəsinə yaz. id-ləri 1-dən başlayaraq ardıcıl təyin et."
+                "Çekdəki yemək və içkiləri JSON kimi çıxar. Valyuta həmişə AZN (manat) olmalıdır. "
+                "Çoxlu porsiya varsa (məs: 'Düyü 4x20.00'), quantity=4, unit_price=5.00 (1 porsiya qiyməti) yaz. "
+                "'Cəmi', 'Subtotal', 'Vergi', 'Servis' sətirlərini items-ə salma; "
+                "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. "
+                "id 1-dən başlasın, assigned_to sahəsini boş string '' saxla."
             ),
         ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ParsedReceipt,
-            temperature=0.1,
-        ),
+        config_kwargs={
+            "response_mime_type": "application/json",
+            "response_schema": ParsedReceipt,
+            "temperature": 0.1,
+        },
     )
-    return ParsedReceipt.model_validate_json(response.text)
+    parsed = ParsedReceipt.model_validate_json(response.text)
+    parsed.currency = "AZN"
+    for item in parsed.items:
+        item.assigned_to = ""
+    return parsed
 
 
 @dp.message(CommandStart())
@@ -95,7 +113,7 @@ async def cmd_start(message: tg_types.Message):
     await message.answer(
         "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
         "📸 Çekin şəklini birbaşa bu çata göndərə bilərsiniz və ya aşağıdakı düyməyə toxunub "
-        "kameradan çəkərək kimin nə yediyini qeyd edə bilərsiniz.",
+        "hər təamın qarşısında kimin yediyini qeyd edə bilərsiniz.",
         reply_markup=keyboard,
     )
 
@@ -129,11 +147,11 @@ async def _process_dm_receipt(message: tg_types.Message, file_obj, mime_type: st
         for item in parsed.items:
             row_total = round(item.quantity * item.unit_price, 2)
             lines.append(
-                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} {parsed.currency}"
+                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} AZN"
             )
         if parsed.service_fee_percent > 0:
             lines.append(f"\n💼 Servis haqqı / ƏDV: {parsed.service_fee_percent}%")
-        lines.append("\nİndi aşağıdakı düyməyə toxunub kimin nə yediyini qeyd edin:")
+        lines.append("\nİndi aşağıdakı düyməyə toxunub hər təamın yanındakı xanada adları seçin:")
 
         keyboard = tg_types.InlineKeyboardMarkup(
             inline_keyboard=[
@@ -226,9 +244,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
 
     items_map = {item.id: item for item in req.items}
-    valid_names = [p.name.strip() for p in req.people if p.name.strip()]
-    if not valid_names:
-        raise HTTPException(status_code=400, detail="Ən azı bir iştirakçı əlavə edin")
+    valid_names = list(dict.fromkeys([n.strip() for n in req.participants if n.strip()]))
 
     tool_trace: List[str] = ["extract_receipt_items (tamamlandı)"]
     final_result: dict = {}
@@ -252,11 +268,12 @@ async def calculate_split_endpoint(req: CalculateRequest):
                 errors.append(f"Naməlum item_id={item_id}")
                 continue
             if portions <= 0 or not consumers:
-                errors.append(f"item_id={item_id} üçün porsiya və iştirakçıları qeyd edin")
+                errors.append(f"'{items_map[item_id].name}' üçün porsiya və adları qeyd edin")
                 continue
+
             for c in consumers:
                 if c not in valid_names:
-                    errors.append(f"'{c}' adlı iştirakçı siyahıda yoxdur: {valid_names}")
+                    valid_names.append(c)
 
             assigned_per_item[item_id] += portions
 
@@ -272,7 +289,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
                         "total_portions": item.quantity,
                         "assigned_portions": assigned_per_item[item_id],
                         "remaining_portions": diff,
-                        "remaining_cost": round(diff * item.unit_price, 2),
+                        "remaining_cost_azn": round(diff * item.unit_price, 2),
                     }
                 )
             elif diff < -0.001:
@@ -299,13 +316,20 @@ async def calculate_split_endpoint(req: CalculateRequest):
         tool_trace.append("calculate_final_split")
         allocations = json.loads(verified_allocations_json)
 
-        subtotals = {name: 0.0 for name in valid_names}
-        details = {name: [] for name in valid_names}
+        all_people = list(valid_names)
+        for entry in allocations:
+            for c in entry.get("consumers", []):
+                name = c.strip()
+                if name and name not in all_people:
+                    all_people.append(name)
+
+        subtotals = {name: 0.0 for name in all_people}
+        details = {name: [] for name in all_people}
 
         for entry in allocations:
             item = items_map[int(entry["item_id"])]
             portions = float(entry["portions"])
-            consumers = [c.strip() for c in entry["consumers"]]
+            consumers = [c.strip() for c in entry["consumers"] if c.strip()]
             cost_block = portions * item.unit_price
             share_per_person = cost_block / len(consumers)
 
@@ -327,7 +351,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
 
         people_results = []
         running_total = 0.0
-        for name in valid_names:
+        for name in all_people:
             sub = round(subtotals[name], 2)
             total = round(subtotals[name] * multiplier, 2)
             running_total = round(running_total + total, 2)
@@ -349,7 +373,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
         nonlocal final_result
         final_result = {
             "status": "success",
-            "currency": req.currency,
+            "currency": "AZN",
             "service_fee_percent": req.service_fee_percent,
             "grand_total": expected_grand_total,
             "people": people_results,
@@ -358,37 +382,40 @@ async def calculate_split_endpoint(req: CalculateRequest):
         return final_result
 
     system_prompt = (
-        "Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. "
-        "Sənə çekdəki təamların siyahısı (id, ad və porsiya sayı) və hər bir iştirakçının qeydləri verilib.\n"
+        "Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. Bütün məbləğlər AZN (manat) ilə hesablanır.\n"
+        "Sənə hər bir təam və onun yanındakı `assigned_to` xanasında yazılmış adlar siyahısı verilib.\n"
         "Fəaliyyət alqoritmin:\n"
-        "1. İştirakçıların qeydlərini çekdəki təamlarla uyğunlaşdır (hərf səhvlərini, qısaltmaları, 'X ilə yarıbayarı', 'hamıya' ifadələrini nəzərə al).\n"
-        "2. MÜTLƏQ `audit_portions` alətini çağır və tam bölüşdürmə JSON-unu ötür.\n"
-        "3. Əgər `audit_portions` status='blocked' qaytararsa (bölüşdürülməmiş və ya artıq porsiya varsa), "
+        "1. Hər təam üçün `assigned_to` xanasını oxu:\n"
+        "   - Əgər adlar vergüllə yazılıbsa (məs: 'Əli, Murad'), həmin təamın bütün porsiyalarını (quantity) bu şəxslər arasında bərabər böl.\n"
+        "   - Əgər 'Hamı' yazılıbsa, `participants` siyahısındakı bütün iştirakçıları consumers kimi götür.\n"
+        "   - Əgər porsiya sayı göstərilibsə (məs: 'Əli (2), Murad (1)'), uyğun olaraq 2 ayrı qeyd yarat.\n"
+        "   - Əgər `assigned_to` boşdursa, həmin təam üçün heç nə əlavə etmə ki, `audit_portions` onu aşkar etsin.\n"
+        "2. MÜTLƏQ `audit_portions` alətini çağır və JSON massivini ötür: "
+        "[{\"item_id\": 1, \"portions\": 1.0, \"consumers\": [\"Əli\", \"Murad\"]}].\n"
+        "3. Əgər `audit_portions` status='blocked' qaytararsa (bölüşdürülməmiş təam və ya porsiya varsa), "
         "`calculate_final_split` alətini ÇAĞIRMA — dərhal dayan və Azərbaycan dilində nəzakətlə "
-        "hansı yeməklərin və neçə porsiyanın hələ bölüşdürülmədiyini yaz.\n"
+        "hansı təamların xanasında ad qeyd olunmadığını və ya neçə porsiyanın qaldığını yaz.\n"
         "4. Yalnız `audit_portions` status='ok' qaytardıqda `calculate_final_split` alətini çağır."
     )
 
     user_payload = json.dumps(
         {
+            "participants": valid_names,
             "receipt_items": [i.model_dump() for i in req.items],
-            "people_notes": [p.model_dump() for p in req.people],
         },
         ensure_ascii=False,
     )
 
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_payload)])]
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        tools=[audit_portions, calculate_final_split],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.0,
-    )
+    config_kwargs = {
+        "system_instruction": system_prompt,
+        "tools": [audit_portions, calculate_final_split],
+        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        "temperature": 0.0,
+    }
 
     for _ in range(4):
-        response = client.models.generate_content(
-            model="gemini-3.8-flash", contents=contents, config=config
-        )
+        response = _generate_fast(contents=contents, config_kwargs=config_kwargs)
         if not response.function_calls:
             if final_result:
                 return final_result
