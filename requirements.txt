@@ -1,5 +1,7 @@
 fastapi
 uvicorn
-python-telegram-bot
+python-multipart
+google-genai
+pydantic
 python-dotenv
-openai
+aiogram
