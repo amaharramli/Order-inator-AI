@@ -25,7 +25,7 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
 client = (
     genai.Client(
         api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=15000),
+        http_options=types.HttpOptions(timeout=25000),
     )
     if GEMINI_API_KEY
     else None
@@ -35,6 +35,7 @@ dp = Dispatcher()
 FAST_MODELS = [
     "gemini-3.8-flash-lite",
     "gemini-3.8-flash",
+    "gemini-2.5-flash",
 ]
 
 
@@ -78,16 +79,30 @@ class SendToChatRequest(BaseModel):
     summary_text: str
 
 
-def _call_gemini_fast(contents, config):
+def _call_gemini_fast(contents, config_kwargs: dict):
     last_err = None
     for model_name in FAST_MODELS:
         try:
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=config,
+                config=types.GenerateContentConfig(
+                    **config_kwargs,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
             )
         except Exception as exc:
+            err_msg = str(exc).lower()
+            if "thinking" in err_msg:
+                try:
+                    return client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**config_kwargs),
+                    )
+                except Exception as inner_exc:
+                    last_err = inner_exc
+                    continue
             last_err = exc
             continue
     raise last_err
@@ -106,11 +121,11 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
                 "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. id 1-dən başlasın."
             ),
         ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractedReceipt,
-            temperature=0.1,
-        ),
+        config_kwargs={
+            "response_mime_type": "application/json",
+            "response_schema": ExtractedReceipt,
+            "temperature": 0.1,
+        },
     )
     extracted = ExtractedReceipt.model_validate_json(response.text)
     detected_currency = (extracted.currency or "").strip().upper() or "AZN"
@@ -442,15 +457,15 @@ async def calculate_split_endpoint(req: CalculateRequest):
     )
 
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_payload)])]
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        tools=[audit_portions, calculate_final_split],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.0,
-    )
+    config_kwargs = {
+        "system_instruction": system_prompt,
+        "tools": [audit_portions, calculate_final_split],
+        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        "temperature": 0.0,
+    }
 
     for _ in range(4):
-        response = _call_gemini_fast(contents=contents, config=config)
+        response = _call_gemini_fast(contents=contents, config_kwargs=config_kwargs)
         if not response.function_calls:
             if final_result:
                 return final_result
