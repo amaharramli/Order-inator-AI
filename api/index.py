@@ -1,508 +1,98 @@
-import base64
-import io
-import json
-import os
-import urllib.parse
-from typing import List, Optional
-
-from aiogram import Bot, Dispatcher, F, types as tg_types
-from aiogram.filters import CommandStart
-from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+import asyncio, json, time
 from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field
+from google.genai import types, errors
+from pydantic import BaseModel
 
-load_dotenv()
+# Порядок: основная -> самая быстрая -> резервная
+MODEL_CHAIN = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
+PER_ATTEMPT_MS = 20_000      # минимум для API — 10 000
+TOTAL_BUDGET_S = 50          # при maxDuration=60
+FALLBACK_CODES = {404, 429, 500, 502, 503, 504}
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
-
-client = (
-    genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=25000),
-    )
-    if GEMINI_API_KEY
-    else None
-)
-dp = Dispatcher()
-
-FAST_MODELS = [
-    "gemini-3.8-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-]
-
-
-class ExtractedItem(BaseModel):
-    id: int
-    name: str
-    quantity: float = Field(default=1.0)
-    unit_price: float
-
-
-class ExtractedReceipt(BaseModel):
-    items: List[ExtractedItem]
-    service_fee_percent: float = Field(default=0.0)
-    currency: str = Field(default="AZN")
-
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
 class ReceiptItem(BaseModel):
     id: int
     name: str
-    quantity: float = Field(default=1.0)
+    quantity: int
     unit_price: float
-    assigned_to: str = Field(default="")
 
-
-class ParsedReceipt(BaseModel):
-    items: List[ReceiptItem]
-    service_fee_percent: float = Field(default=0.0)
-    currency: str = Field(default="AZN")
-
-
-class CalculateRequest(BaseModel):
-    items: List[ReceiptItem]
-    service_fee_percent: float = 0.0
+class Receipt(BaseModel):
+    items: list[ReceiptItem]
+    service_fee_percent: float = 0
     currency: str = "AZN"
-    participants: List[str] = Field(default_factory=list)
-    telegram_user_id: Optional[int] = None
 
+def _thinking_variants():
+    """Сначала минимальный thinking, потом без настройки — на случай, если SDK/модель не принимает параметр."""
+    variants = []
+    try:
+        variants.append(types.ThinkingConfig(thinking_level="minimal"))
+    except Exception:
+        pass
+    try:
+        variants.append(types.ThinkingConfig(thinking_budget=0))
+    except Exception:
+        pass
+    variants.append(None)
+    return variants
 
-class SendToChatRequest(BaseModel):
-    telegram_user_id: int
-    summary_text: str
-
-
-def _call_gemini_fast(contents, config_kwargs: dict):
+async def generate_with_fallback(contents, *, system_instruction=None,
+                                 response_schema=None, tools=None, models=MODEL_CHAIN):
+    start = time.monotonic()
     last_err = None
-    for model_name in FAST_MODELS:
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    **config_kwargs,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
+    for model in models:
+        for thinking in _thinking_variants():
+            remaining = TOTAL_BUDGET_S - (time.monotonic() - start)
+            if remaining < 10:
+                raise TimeoutError("Vaxt limiti bitdi") from last_err
+            timeout_ms = int(min(PER_ATTEMPT_MS, remaining * 1000))
+            cfg = dict(
+                http_options=types.HttpOptions(timeout=timeout_ms),
+                temperature=0,
             )
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if "thinking" in err_msg:
-                try:
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(**config_kwargs),
-                    )
-                except Exception as inner_exc:
-                    last_err = inner_exc
-                    continue
-            last_err = exc
-            continue
-    raise last_err
+            if system_instruction: cfg["system_instruction"] = system_instruction
+            if thinking: cfg["thinking_config"] = thinking
+            if response_schema:
+                cfg["response_mime_type"] = "application/json"
+                cfg["response_schema"] = response_schema
+            if tools: cfg["tools"] = tools
+            try:
+                return await client.aio.models.generate_content(
+                    model=model, contents=contents,
+                    config=types.GenerateContentConfig(**cfg))
+            except errors.APIError as e:
+                last_err = e
+                msg = str(e).lower()
+                if e.code == 400 and "think" in msg:
+                    continue            # тот же model, следующий вариант thinking
+                if e.code in FALLBACK_CODES:
+                    break               # к следующей модели
+                raise                   # реальная ошибка (ключ, запрос) — не маскируем
+            except (asyncio.TimeoutError, TimeoutError) as e:
+                last_err = e
+                break
+    raise last_err or RuntimeError("Gemini cavab vermədi")
 
+CURRENCY_MAP = {"₽": "RUB", "$": "USD", "€": "EUR", "₼": "AZN", "₺": "TRY",
+                "RUB": "RUB", "USD": "USD", "EUR": "EUR", "TRY": "TRY", "AZN": "AZN"}
 
-def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
-    response = _call_gemini_fast(
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-            (
-                "Çekdəki yemək və içkiləri JSON kimi çıxar. "
-                "Çekdə valyuta göstərilibsə (məs: RUB, USD, EUR, TRY, AZN və ya ₽, $, €, ₼), onu currency sahəsinə ISO kodu kimi yaz (məs: RUB, USD, AZN); "
-                "əgər çekdə valyuta ümumiyyətlə göstərilməyibsə, currency='AZN' yaz. "
-                "Çoxlu porsiya varsa (məs: 'Düyü 4x20.00'), quantity=4, unit_price=5.00 (1 porsiya qiyməti) yaz. "
-                "'Cəmi', 'Subtotal', 'Vergi', 'Servis' sətirlərini items-ə salma; "
-                "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. id 1-dən başlasın."
-            ),
-        ],
-        config_kwargs={
-            "response_mime_type": "application/json",
-            "response_schema": ExtractedReceipt,
-            "temperature": 0.1,
-        },
+def normalize_currency(c: str | None) -> str:
+    return CURRENCY_MAP.get((c or "").strip().upper(), CURRENCY_MAP.get((c or "").strip(), "AZN"))
+
+PARSE_PROMPT = """Bu restoran çekidir. JSON qaytar: items (id 1-dən başlayaraq, name, quantity, unit_price),
+service_fee_percent, currency.
+Qaydalar:
+- Cəmi, Subtotal, Vergi, Servis, Всего, Итого sətirlərini items-ə daxil etmə. Servis/ƏDV faizi varsa service_fee_percent-ə yaz, yoxdursa 0.
+- Çekdə sütun "Сумма/Məbləğ" sətir üzrə CƏMİ məbləği göstərir. unit_price = sətir məbləği / quantity (1 porsiyanın qiyməti).
+  Məsələn "Düyü 4x20.00" -> quantity=4, unit_price=5.00.
+- currency: çekdə valyuta (RUB, USD, EUR, TRY, AZN, ₽, $, €, ₼) göstərilibsə ISO kodunu yaz. Heç bir valyuta yoxdursa "AZN".
+- Adları çekdəki kimi saxla. Rəqəmləri dəqiq oxu."""
+
+async def parse_receipt(image_bytes: bytes, mime: str = "image/jpeg") -> dict:
+    resp = await generate_with_fallback(
+        [types.Part.from_bytes(data=image_bytes, mime_type=mime), PARSE_PROMPT],
+        response_schema=Receipt,
     )
-    extracted = ExtractedReceipt.model_validate_json(response.text)
-    detected_currency = (extracted.currency or "").strip().upper() or "AZN"
-    return ParsedReceipt(
-        items=[
-            ReceiptItem(
-                id=i.id,
-                name=i.name,
-                quantity=i.quantity,
-                unit_price=i.unit_price,
-                assigned_to="",
-            )
-            for i in extracted.items
-        ],
-        service_fee_percent=extracted.service_fee_percent,
-        currency=detected_currency,
-    )
-
-
-@dp.message(CommandStart())
-async def cmd_start(message: tg_types.Message):
-    keyboard = tg_types.InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                tg_types.InlineKeyboardButton(
-                    text="🧾 Hesab bölüşdürücünü aç",
-                    web_app=tg_types.WebAppInfo(url=WEBAPP_URL),
-                )
-            ]
-        ]
-    )
-    await message.answer(
-        "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
-        "📸 Çekin şəklini birbaşa bu çata göndərə bilərsiniz və ya aşağıdakı düyməyə toxunub "
-        "hər təamın qarşısında kimin yediyini qeyd edə bilərsiniz.",
-        reply_markup=keyboard,
-    )
-
-
-async def _process_dm_receipt(message: tg_types.Message, file_obj, mime_type: str):
-    if not client:
-        await message.answer("❌ GEMINI_API_KEY təyin edilməyib.")
-        return
-
-    wait_msg = await message.answer(
-        "⏳ Çekin şəkli qəbul edildi! Süni intellekt təamları və qiymətləri oxuyur..."
-    )
-    try:
-        buffer = io.BytesIO()
-        await message.bot.download(file_obj, destination=buffer)
-        image_bytes = buffer.getvalue()
-
-        parsed = extract_receipt_items(image_bytes, mime_type)
-        if not parsed.items:
-            await wait_msg.edit_text(
-                "⚠️ Çekdə heç bir təam tapılmadı. Zəhmət olmasa daha aydın şəkil göndərin."
-            )
-            return
-
-        payload_json = parsed.model_dump_json()
-        encoded = base64.urlsafe_b64encode(payload_json.encode("utf-8")).decode("ascii")
-        sep = "&" if "?" in WEBAPP_URL else "?"
-        prefill_url = f"{WEBAPP_URL}{sep}prefill={urllib.parse.quote(encoded)}"
-
-        lines = ["✅ Çek uğurla oxundu!\n"]
-        for item in parsed.items:
-            row_total = round(item.quantity * item.unit_price, 2)
-            lines.append(
-                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} {parsed.currency}"
-            )
-        if parsed.service_fee_percent > 0:
-            lines.append(f"\n💼 Servis haqqı / ƏDV: {parsed.service_fee_percent}%")
-        lines.append("\nİndi aşağıdakı düyməyə toxunub hər təamın yanındakı xanada adları seçin:")
-
-        keyboard = tg_types.InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    tg_types.InlineKeyboardButton(
-                        text="🧾 Təamları bölüşdür",
-                        web_app=tg_types.WebAppInfo(url=prefill_url),
-                    )
-                ]
-            ]
-        )
-        await wait_msg.edit_text("\n".join(lines), reply_markup=keyboard)
-    except Exception as e:
-        await wait_msg.edit_text(f"❌ Çekin tanınması zamanı xəta: {e}")
-
-
-@dp.message(F.photo)
-async def handle_receipt_photo(message: tg_types.Message):
-    await _process_dm_receipt(message, message.photo[-1], "image/jpeg")
-
-
-@dp.message(F.document)
-async def handle_receipt_document(message: tg_types.Message):
-    mime = message.document.mime_type or ""
-    if not mime.startswith("image/"):
-        await message.answer("⚠️ Zəhmət olmasa çekin şəklini (foto və ya şəkil faylı) göndərin.")
-        return
-    await _process_dm_receipt(message, message.document, mime)
-
-
-app = FastAPI(title="Order-inator Agent")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.get("/", response_class=HTMLResponse)
-async def serve_webapp():
-    for candidate in (
-        os.path.join(BASE_DIR, "templates", "index.html"),
-        os.path.join(os.getcwd(), "templates", "index.html"),
-    ):
-        if os.path.exists(candidate):
-            with open(candidate, "r", encoding="utf-8") as f:
-                return HTMLResponse(content=f.read())
-    raise HTTPException(status_code=500, detail="templates/index.html tapılmadı")
-
-
-@app.get("/api/health")
-async def health_check():
-    return {
-        "status": "ok",
-        "gemini_configured": bool(GEMINI_API_KEY),
-        "bot_configured": bool(BOT_TOKEN),
-    }
-
-
-@app.post("/api/webhook")
-async def telegram_webhook(request: Request):
-    if not BOT_TOKEN:
-        return {"ok": False, "error": "BOT_TOKEN tapılmadı"}
-    bot = Bot(token=BOT_TOKEN)
-    try:
-        data = await request.json()
-        update = tg_types.Update.model_validate(data, context={"bot": bot})
-        await dp.feed_update(bot, update)
-        return {"ok": True}
-    finally:
-        await bot.session.close()
-
-
-@app.post("/api/parse", response_model=ParsedReceipt)
-async def parse_receipt_endpoint(file: UploadFile = File(...)):
-    if not client:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
-    image_bytes = await file.read()
-    mime_type = file.content_type or "image/jpeg"
-    try:
-        return extract_receipt_items(image_bytes, mime_type)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Çekin tanınması zamanı xəta: {e}")
-
-
-@app.post("/api/calculate")
-async def calculate_split_endpoint(req: CalculateRequest):
-    if not client:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
-
-    items_map = {item.id: item for item in req.items}
-    valid_names = list(dict.fromkeys([n.strip() for n in req.participants if n.strip()]))
-    active_currency = (req.currency or "AZN").strip().upper() or "AZN"
-
-    tool_trace: List[str] = ["extract_receipt_items (tamamlandı)"]
-    final_result: dict = {}
-
-    def audit_portions(allocations_json: str) -> dict:
-        tool_trace.append("audit_portions")
-        try:
-            allocations = json.loads(allocations_json)
-        except Exception as exc:
-            return {"status": "error", "message": f"Yanlış JSON formatı: {exc}"}
-
-        assigned_per_item = {item_id: 0.0 for item_id in items_map}
-        errors = []
-
-        for entry in allocations:
-            item_id = int(entry.get("item_id", -1))
-            portions = float(entry.get("portions", 0))
-            consumers = [c.strip() for c in entry.get("consumers", []) if c.strip()]
-
-            if item_id not in items_map:
-                errors.append(f"Naməlum item_id={item_id}")
-                continue
-            if portions <= 0 or not consumers:
-                errors.append(f"'{items_map[item_id].name}' üçün porsiya və adları qeyd edin")
-                continue
-
-            for c in consumers:
-                if c not in valid_names:
-                    valid_names.append(c)
-
-            assigned_per_item[item_id] += portions
-
-        missing = []
-        overflow = []
-        for item_id, item in items_map.items():
-            diff = round(item.quantity - assigned_per_item[item_id], 4)
-            if diff > 0.001:
-                missing.append(
-                    {
-                        "item_id": item_id,
-                        "name": item.name,
-                        "total_portions": item.quantity,
-                        "assigned_portions": assigned_per_item[item_id],
-                        "remaining_portions": diff,
-                        "remaining_cost": round(diff * item.unit_price, 2),
-                        "currency": active_currency,
-                    }
-                )
-            elif diff < -0.001:
-                overflow.append(
-                    {
-                        "item_id": item_id,
-                        "name": item.name,
-                        "total_portions": item.quantity,
-                        "assigned_portions": assigned_per_item[item_id],
-                    }
-                )
-
-        if errors or missing or overflow:
-            return {
-                "status": "blocked",
-                "errors": errors,
-                "missing_items": missing,
-                "overflow_items": overflow,
-            }
-
-        return {"status": "ok", "verified_allocations": allocations}
-
-    def calculate_final_split(verified_allocations_json: str) -> dict:
-        tool_trace.append("calculate_final_split")
-        allocations = json.loads(verified_allocations_json)
-
-        all_people = list(valid_names)
-        for entry in allocations:
-            for c in entry.get("consumers", []):
-                name = c.strip()
-                if name and name not in all_people:
-                    all_people.append(name)
-
-        subtotals = {name: 0.0 for name in all_people}
-        details = {name: [] for name in all_people}
-
-        for entry in allocations:
-            item = items_map[int(entry["item_id"])]
-            portions = float(entry["portions"])
-            consumers = [c.strip() for c in entry["consumers"] if c.strip()]
-            cost_block = portions * item.unit_price
-            share_per_person = cost_block / len(consumers)
-
-            for person in consumers:
-                subtotals[person] += share_per_person
-                label = f"{item.name}"
-                if portions != 1:
-                    label += f" ({portions:g} pors.)"
-                if len(consumers) > 1:
-                    label += f" [{len(consumers)} nəfərə]"
-                details[person].append(
-                    {"label": label, "amount": round(share_per_person, 2)}
-                )
-
-        multiplier = 1.0 + (req.service_fee_percent / 100.0)
-        expected_grand_total = round(
-            sum(i.quantity * i.unit_price for i in req.items) * multiplier, 2
-        )
-
-        people_results = []
-        running_total = 0.0
-        for name in all_people:
-            sub = round(subtotals[name], 2)
-            total = round(subtotals[name] * multiplier, 2)
-            running_total = round(running_total + total, 2)
-            people_results.append(
-                {
-                    "name": name,
-                    "subtotal": sub,
-                    "service_fee": round(total - sub, 2),
-                    "total": total,
-                    "items": details[name],
-                }
-            )
-
-        drift = round(expected_grand_total - running_total, 2)
-        if abs(drift) >= 0.01 and people_results:
-            richest = max(people_results, key=lambda x: x["total"])
-            richest["total"] = round(richest["total"] + drift, 2)
-
-        nonlocal final_result
-        final_result = {
-            "status": "success",
-            "currency": active_currency,
-            "service_fee_percent": req.service_fee_percent,
-            "grand_total": expected_grand_total,
-            "people": people_results,
-            "tool_trace": tool_trace,
-        }
-        return final_result
-
-    system_prompt = (
-        f"Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. Aktiv valyuta: {active_currency}.\n"
-        "Sənə hər bir təam və onun yanındakı `assigned_to` xanasında yazılmış adlar siyahısı verilib.\n"
-        "Fəaliyyət alqoritmin:\n"
-        "1. Hər təam üçün `assigned_to` xanasını oxu:\n"
-        "   - Əgər adlar vergüllə yazılıbsa (məs: 'Əli, Murad'), həmin təamın bütün porsiyalarını (quantity) bu şəxslər arasında bərabər böl.\n"
-        "   - Əgər 'Hamı' yazılıbsa, `participants` siyahısındakı bütün iştirakçıları consumers kimi götür.\n"
-        "   - Əgər porsiya sayı göstərilibsə (məs: 'Əli (2), Murad (1)'), uyğun olaraq 2 ayrı qeyd yarat.\n"
-        "   - Əgər `assigned_to` boşdursa, həmin təam üçün heç nə əlavə etmə ki, `audit_portions` onu aşkar etsin.\n"
-        "2. MÜTLƏQ `audit_portions` alətini çağır və JSON massivini ötür: "
-        "[{\"item_id\": 1, \"portions\": 1.0, \"consumers\": [\"Əli\", \"Murad\"]}].\n"
-        "3. Əgər `audit_portions` status='blocked' qaytararsa (bölüşdürülməmiş təam və ya porsiya varsa), "
-        "`calculate_final_split` alətini ÇAĞIRMA — dərhal dayan və Azərbaycan dilində nəzakətlə "
-        "hansı təamların xanasında ad qeyd olunmadığını və ya neçə porsiyanın qaldığını yaz.\n"
-        "4. Yalnız `audit_portions` status='ok' qaytardıqda `calculate_final_split` alətini çağır."
-    )
-
-    user_payload = json.dumps(
-        {
-            "currency": active_currency,
-            "participants": valid_names,
-            "receipt_items": [i.model_dump() for i in req.items],
-        },
-        ensure_ascii=False,
-    )
-
-    contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_payload)])]
-    config_kwargs = {
-        "system_instruction": system_prompt,
-        "tools": [audit_portions, calculate_final_split],
-        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
-        "temperature": 0.0,
-    }
-
-    for _ in range(4):
-        response = _call_gemini_fast(contents=contents, config_kwargs=config_kwargs)
-        if not response.function_calls:
-            if final_result:
-                return final_result
-            return {
-                "status": "incomplete",
-                "message": response.text,
-                "tool_trace": tool_trace,
-            }
-
-        contents.append(response.candidates[0].content)
-        fn_responses = []
-        for fc in response.function_calls:
-            if fc.name == "audit_portions":
-                res = audit_portions(**fc.args)
-            elif fc.name == "calculate_final_split":
-                res = calculate_final_split(**fc.args)
-            else:
-                res = {"error": f"Unknown tool {fc.name}"}
-            fn_responses.append(
-                types.Part.from_function_response(name=fc.name, response=res)
-            )
-        contents.append(types.Content(role="user", parts=fn_responses))
-
-    if final_result:
-        return final_result
-    return {"status": "incomplete", "message": "Hesablamanı tamamlamaq mümkün olmadı.", "tool_trace": tool_trace}
-
-
-@app.post("/api/send-to-chat")
-async def send_to_chat(req: SendToChatRequest):
-    if not BOT_TOKEN:
-        raise HTTPException(status_code=500, detail="BOT_TOKEN təyin edilməyib")
-    bot = Bot(token=BOT_TOKEN)
-    try:
-        await bot.send_message(chat_id=req.telegram_user_id, text=req.summary_text)
-        return {"ok": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        await bot.session.close()
+    data = resp.parsed.model_dump() if getattr(resp, "parsed", None) else json.loads(resp.text)
+    data["currency"] = normalize_currency(data.get("currency"))
+    return data
