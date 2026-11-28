@@ -25,7 +25,7 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
 client = (
     genai.Client(
         api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=9000),
+        http_options=types.HttpOptions(timeout=15000),
     )
     if GEMINI_API_KEY
     else None
