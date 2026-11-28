@@ -1,7 +1,7 @@
 fastapi
-uvicorn
-python-multipart
+aiogram
 google-genai
 pydantic
+python-multipart
 python-dotenv
-aiogram
+httpx
