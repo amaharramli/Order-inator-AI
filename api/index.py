@@ -1,8 +1,11 @@
+import base64
+import io
 import json
 import os
+import urllib.parse
 from typing import List, Optional
 
-from aiogram import Bot, Dispatcher, types as tg_types
+from aiogram import Bot, Dispatcher, F, types as tg_types
 from aiogram.filters import CommandStart
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -54,38 +57,9 @@ class SendToChatRequest(BaseModel):
     summary_text: str
 
 
-@dp.message(CommandStart())
-async def cmd_start(message: tg_types.Message):
-    keyboard = tg_types.InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                tg_types.InlineKeyboardButton(
-                    text="🧾 Hesab bölüşdürücünü aç",
-                    web_app=tg_types.WebAppInfo(url=WEBAPP_URL),
-                )
-            ]
-        ]
-    )
-    await message.answer(
-        "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
-        "Aşağıdakı düyməyə toxunun, çekin şəklini yükləyin, dostlarınızı və kimin nə yediyini yazın — "
-        "heç bir «havada qalan» porsiya qalmaması üçün hər şeyi dəqiq yoxlayacağam.",
-        reply_markup=keyboard,
-    )
-
-
-app = FastAPI(title="Order-inator Agent")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
@@ -104,6 +78,99 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
         ),
     )
     return ParsedReceipt.model_validate_json(response.text)
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: tg_types.Message):
+    keyboard = tg_types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                tg_types.InlineKeyboardButton(
+                    text="🧾 Hesab bölüşdürücünü aç",
+                    web_app=tg_types.WebAppInfo(url=WEBAPP_URL),
+                )
+            ]
+        ]
+    )
+    await message.answer(
+        "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
+        "📸 Çekin şəklini birbaşa bu çata göndərə bilərsiniz və ya aşağıdakı düyməyə toxunub "
+        "kameradan çəkərək kimin nə yediyini qeyd edə bilərsiniz.",
+        reply_markup=keyboard,
+    )
+
+
+async def _process_dm_receipt(message: tg_types.Message, file_obj, mime_type: str):
+    if not client:
+        await message.answer("❌ GEMINI_API_KEY təyin edilməyib.")
+        return
+
+    wait_msg = await message.answer(
+        "⏳ Çekin şəkli qəbul edildi! Süni intellekt təamları və qiymətləri oxuyur..."
+    )
+    try:
+        buffer = io.BytesIO()
+        await message.bot.download(file_obj, destination=buffer)
+        image_bytes = buffer.getvalue()
+
+        parsed = extract_receipt_items(image_bytes, mime_type)
+        if not parsed.items:
+            await wait_msg.edit_text(
+                "⚠️ Çekdə heç bir təam tapılmadı. Zəhmət olmasa daha aydın şəkil göndərin."
+            )
+            return
+
+        payload_json = parsed.model_dump_json()
+        encoded = base64.urlsafe_b64encode(payload_json.encode("utf-8")).decode("ascii")
+        sep = "&" if "?" in WEBAPP_URL else "?"
+        prefill_url = f"{WEBAPP_URL}{sep}prefill={urllib.parse.quote(encoded)}"
+
+        lines = ["✅ Çek uğurla oxundu!\n"]
+        for item in parsed.items:
+            row_total = round(item.quantity * item.unit_price, 2)
+            lines.append(
+                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} {parsed.currency}"
+            )
+        if parsed.service_fee_percent > 0:
+            lines.append(f"\n💼 Servis haqqı / ƏDV: {parsed.service_fee_percent}%")
+        lines.append("\nİndi aşağıdakı düyməyə toxunub kimin nə yediyini qeyd edin:")
+
+        keyboard = tg_types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    tg_types.InlineKeyboardButton(
+                        text="🧾 Təamları bölüşdür",
+                        web_app=tg_types.WebAppInfo(url=prefill_url),
+                    )
+                ]
+            ]
+        )
+        await wait_msg.edit_text("\n".join(lines), reply_markup=keyboard)
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ Çekin tanınması zamanı xəta: {e}")
+
+
+@dp.message(F.photo)
+async def handle_receipt_photo(message: tg_types.Message):
+    await _process_dm_receipt(message, message.photo[-1], "image/jpeg")
+
+
+@dp.message(F.document)
+async def handle_receipt_document(message: tg_types.Message):
+    mime = message.document.mime_type or ""
+    if not mime.startswith("image/"):
+        await message.answer("⚠️ Zəhmət olmasa çekin şəklini (foto və ya şəkil faylı) göndərin.")
+        return
+    await _process_dm_receipt(message, message.document, mime)
+
+
+app = FastAPI(title="Order-inator Agent")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -320,7 +387,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
 
     for _ in range(4):
         response = client.models.generate_content(
-            model="gemini-2.5-flash", contents=contents, config=config
+            model="gemini-3.8-flash", contents=contents, config=config
         )
         if not response.function_calls:
             if final_result:
