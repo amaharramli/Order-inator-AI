@@ -102,7 +102,7 @@
     <div id="resultList" class="space-y-3"></div>
     <div id="traceBox" class="mt-3 text-[11px] opacity-60"></div>
 
-    <button type="button" onclick="sendToTelegram()"
+    <button id="sendTgBtn" type="button" onclick="sendToTelegram()"
       class="w-full mt-4 bg-sky-600 hover:bg-sky-500 text-white font-semibold py-2.5 rounded-xl transition">
       📤 Nəticəni Telegram-a göndər
     </button>
@@ -152,7 +152,7 @@
       if (!prefillParam) return;
       try {
         const data = JSON.parse(decodeBase64Utf8(prefillParam));
-        items = (data.items || []).map(it => ({ ...it, assigned_to: it.assigned_to || "" }));
+        items = (data.items || []).map((it) => ({ ...it, assigned_to: it.assigned_to || "" }));
         setCurrencyState(data.currency || "AZN");
         document.getElementById("serviceFee").value = data.service_fee_percent || 0;
 
@@ -168,18 +168,31 @@
       }
     });
 
-    function compressImage(file, maxWidth = 800, quality = 0.7) {
-      return new Promise((resolve) => {
+    function compressImage(file, maxWidth = 768, quality = 0.68) {
+      return new Promise((resolve, reject) => {
         const img = new Image();
+        const objectUrl = URL.createObjectURL(file);
         img.onload = () => {
+          URL.revokeObjectURL(objectUrl);
           const scale = Math.min(1, maxWidth / img.width);
           const canvas = document.createElement("canvas");
-          canvas.width = img.width * scale;
-          canvas.height = img.height * scale;
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
           canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob((blob) => resolve(blob), "image/jpeg", quality);
+          canvas.toBlob(
+            (blob) => {
+              if (blob) resolve(blob);
+              else reject(new Error("Şəkil sıxılarkən xəta baş verdi"));
+            },
+            "image/jpeg",
+            quality
+          );
         };
-        img.src = URL.createObjectURL(file);
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error("Şəkil faylı oxunmadı"));
+        };
+        img.src = objectUrl;
       });
     }
 
@@ -222,7 +235,7 @@
         }
         if (!res.ok) throw new Error(data.detail || "Server xətası");
 
-        items = (data.items || []).map(it => ({ ...it, assigned_to: "" }));
+        items = (data.items || []).map((it) => ({ ...it, assigned_to: "" }));
         setCurrencyState(data.currency || "AZN");
         document.getElementById("serviceFee").value = data.service_fee_percent || 0;
 
@@ -270,8 +283,8 @@
     function removeParticipant(pIdx) {
       const removed = participants[pIdx];
       participants.splice(pIdx, 1);
-      items.forEach(item => {
-        const list = parseAssignedNames(item.assigned_to).filter(n => n !== removed);
+      items.forEach((item) => {
+        const list = parseAssignedNames(item.assigned_to).filter((n) => n !== removed);
         item.assigned_to = list.join(", ");
       });
       renderParticipants();
@@ -281,14 +294,16 @@
     function parseAssignedNames(str) {
       return String(str || "")
         .split(",")
-        .map(s => s.trim())
+        .map((s) => s.trim())
         .filter(Boolean);
     }
 
-    function toggleNameOnItem(itemIdx, name) {
+    function toggleNameOnItem(itemIdx, pIdx) {
+      const name = participants[pIdx];
+      if (!name) return;
       const current = parseAssignedNames(items[itemIdx].assigned_to);
       const exists = current.includes(name);
-      const updated = exists ? current.filter(n => n !== name) : [...current, name];
+      const updated = exists ? current.filter((n) => n !== name) : [...current, name];
       items[itemIdx].assigned_to = updated.join(", ");
       renderItems();
     }
@@ -302,10 +317,10 @@
       const container = document.getElementById("itemsList");
       container.innerHTML = items.map((item, idx) => {
         const selectedNames = parseAssignedNames(item.assigned_to);
-        const chipsHtml = participants.map(name => {
+        const chipsHtml = participants.map((name, pIdx) => {
           const active = selectedNames.includes(name);
           return `
-            <button type="button" onclick="toggleNameOnItem(${idx}, '${escapeHtml(name).replace(/'/g, "\\'")}')"
+            <button type="button" onclick="toggleNameOnItem(${idx}, ${pIdx})"
               class="px-2 py-0.5 rounded-md text-[11px] font-medium border transition ${
                 active
                   ? "bg-emerald-600 border-emerald-500 text-white"
@@ -321,10 +336,10 @@
             <div class="flex items-center gap-1.5">
               <input value="${escapeHtml(item.name)}" onchange="items[${idx}].name = this.value"
                 class="flex-1 bg-transparent font-semibold text-sm focus:outline-none" />
-              <input type="number" step="0.5" value="${item.quantity}" onchange="items[${idx}].quantity = parseFloat(this.value)"
+              <input type="number" step="0.5" value="${item.quantity}" onchange="items[${idx}].quantity = parseFloat(this.value) || 0"
                 class="w-12 bg-slate-900 border border-slate-700 rounded px-1 py-1 text-center" title="Porsiya sayı" />
               <span class="opacity-60">×</span>
-              <input type="number" step="0.01" value="${item.unit_price}" onchange="items[${idx}].unit_price = parseFloat(this.value)"
+              <input type="number" step="0.01" value="${item.unit_price}" onchange="items[${idx}].unit_price = parseFloat(this.value) || 0"
                 class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right" title="1 porsiya (${escapeHtml(currency)})" />
               <span class="font-semibold text-emerald-400">${escapeHtml(currency)}</span>
               <button type="button" onclick="removeItem(${idx})" class="opacity-50 hover:opacity-100 pl-1" title="Sil">✕</button>
@@ -349,7 +364,7 @@
     }
 
     function addEmptyItem() {
-      const nextId = items.length ? Math.max(...items.map(i => i.id)) + 1 : 1;
+      const nextId = items.length ? Math.max(...items.map((i) => i.id)) + 1 : 1;
       items.push({ id: nextId, name: "Yeni təam", quantity: 1, unit_price: 0, assigned_to: "" });
       renderItems();
     }
@@ -419,10 +434,10 @@
       document.getElementById("grandTotalBadge").textContent =
         `Cəmi: ${data.grand_total} ${cur} (+${data.service_fee_percent}%)`;
 
-      let textLines = [`🧾 Çek üzrə yekun hesab (+${data.service_fee_percent}% servis haqqı daxil):\n`];
+      const textLines = [`🧾 Çek üzrə yekun hesab (+${data.service_fee_percent}% servis haqqı daxil):\n`];
 
-      list.innerHTML = data.people.map(p => {
-        const itemsHtml = p.items.map(i => `<li>• ${escapeHtml(i.label)}: ${i.amount} ${cur}</li>`).join("");
+      list.innerHTML = data.people.map((p) => {
+        const itemsHtml = p.items.map((i) => `<li>• ${escapeHtml(i.label)}: ${i.amount} ${cur}</li>`).join("");
         textLines.push(`👤 ${p.name}: ${p.total} ${cur} (təamlar: ${p.subtotal} + servis: ${p.service_fee})`);
         return `
           <div class="bg-slate-800/90 border border-slate-700 rounded-xl p-3">
@@ -446,16 +461,25 @@
     async function sendToTelegram() {
       const userId = tg?.initDataUnsafe?.user?.id;
       if (!userId) {
-        navigator.clipboard?.writeText(lastSummaryText);
+        await navigator.clipboard?.writeText(lastSummaryText);
         alert("Avtomatik göndərmək üçün tətbiqi Telegram daxilində açın. Mətn mübadilə buferinə kopyalandı!");
         return;
       }
-      await fetch("/api/send-to-chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ telegram_user_id: userId, summary_text: lastSummaryText })
-      });
-      tg.close();
+      const btn = document.getElementById("sendTgBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/send-to-chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ telegram_user_id: userId, summary_text: lastSummaryText })
+        });
+        if (!res.ok) throw new Error("Telegram mesajı göndərilmədi");
+        tg.close();
+      } catch (err) {
+        alert("Xəta: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
     }
   </script>
 </body>
