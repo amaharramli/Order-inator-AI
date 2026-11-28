@@ -1,336 +1,392 @@
-<!DOCTYPE html>
-<html lang="az">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Order-inator — Hesab bölüşdürücü</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <style>
-    body {
-      background-color: var(--tg-theme-bg-color, #0f172a);
-      color: var(--tg-theme-text-color, #f8fafc);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+import base64
+import io
+import json
+import os
+import urllib.parse
+from typing import List, Optional
+
+from aiogram import Bot, Dispatcher, F, types as tg_types
+from aiogram.filters import CommandStart
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+dp = Dispatcher()
+
+
+class ReceiptItem(BaseModel):
+    id: int
+    name: str
+    quantity: float = Field(default=1.0)
+    unit_price: float
+    assigned_to: str = Field(default="")
+
+
+class ParsedReceipt(BaseModel):
+    items: List[ReceiptItem]
+    service_fee_percent: float = Field(default=0.0)
+    currency: str = Field(default="AZN")
+
+
+class CalculateRequest(BaseModel):
+    items: List[ReceiptItem]
+    service_fee_percent: float = 0.0
+    currency: str = "AZN"
+    participants: List[str] = Field(default_factory=list)
+    telegram_user_id: Optional[int] = None
+
+
+class SendToChatRequest(BaseModel):
+    telegram_user_id: int
+    summary_text: str
+
+
+def _generate_fast(contents, config_kwargs: dict):
+    try:
+        return client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                **config_kwargs,
+                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+            ),
+        )
+    except Exception as exc:
+        if "thinking" in str(exc).lower():
+            return client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        raise
+
+
+def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
+    response = _generate_fast(
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            (
+                "Çekdəki yemək və içkiləri JSON kimi çıxar. Valyuta həmişə AZN (manat) olmalıdır. "
+                "Çoxlu porsiya varsa (məs: 'Düyü 4x20.00'), quantity=4, unit_price=5.00 (1 porsiya qiyməti) yaz. "
+                "'Cəmi', 'Subtotal', 'Vergi', 'Servis' sətirlərini items-ə salma; "
+                "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. "
+                "id 1-dən başlasın, assigned_to sahəsini boş string '' saxla."
+            ),
+        ],
+        config_kwargs={
+            "response_mime_type": "application/json",
+            "response_schema": ParsedReceipt,
+            "temperature": 0.1,
+        },
+    )
+    parsed = ParsedReceipt.model_validate_json(response.text)
+    parsed.currency = "AZN"
+    for item in parsed.items:
+        item.assigned_to = ""
+    return parsed
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: tg_types.Message):
+    keyboard = tg_types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                tg_types.InlineKeyboardButton(
+                    text="🧾 Hesab bölüşdürücünü aç",
+                    web_app=tg_types.WebAppInfo(url=WEBAPP_URL),
+                )
+            ]
+        ]
+    )
+    await message.answer(
+        "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
+        "📸 Çekin şəklini birbaşa bu çata göndərə bilərsiniz və ya aşağıdakı düyməyə toxunub "
+        "hər təamın qarşısında kimin yediyini qeyd edə bilərsiniz.",
+        reply_markup=keyboard,
+    )
+
+
+async def _process_dm_receipt(message: tg_types.Message, file_obj, mime_type: str):
+    if not client:
+        await message.answer("❌ GEMINI_API_KEY təyin edilməyib.")
+        return
+
+    wait_msg = await message.answer(
+        "⏳ Çekin şəkli qəbul edildi! Süni intellekt təamları və qiymətləri oxuyur..."
+    )
+    try:
+        buffer = io.BytesIO()
+        await message.bot.download(file_obj, destination=buffer)
+        image_bytes = buffer.getvalue()
+
+        parsed = extract_receipt_items(image_bytes, mime_type)
+        if not parsed.items:
+            await wait_msg.edit_text(
+                "⚠️ Çekdə heç bir təam tapılmadı. Zəhmət olmasa daha aydın şəkil göndərin."
+            )
+            return
+
+        payload_json = parsed.model_dump_json()
+        encoded = base64.urlsafe_b64encode(payload_json.encode("utf-8")).decode("ascii")
+        sep = "&" if "?" in WEBAPP_URL else "?"
+        prefill_url = f"{WEBAPP_URL}{sep}prefill={urllib.parse.quote(encoded)}"
+
+        lines = ["✅ Çek uğurla oxundu!\n"]
+        for item in parsed.items:
+            row_total = round(item.quantity * item.unit_price, 2)
+            lines.append(
+                f"• {item.name} — {item.quantity:g} × {item.unit_price} = {row_total} AZN"
+            )
+        if parsed.service_fee_percent > 0:
+            lines.append(f"\n💼 Servis haqqı / ƏDV: {parsed.service_fee_percent}%")
+        lines.append("\nİndi aşağıdakı düyməyə toxunub hər təamın yanındakı xanada adları seçin:")
+
+        keyboard = tg_types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    tg_types.InlineKeyboardButton(
+                        text="🧾 Təamları bölüşdür",
+                        web_app=tg_types.WebAppInfo(url=prefill_url),
+                    )
+                ]
+            ]
+        )
+        await wait_msg.edit_text("\n".join(lines), reply_markup=keyboard)
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ Çekin tanınması zamanı xəta: {e}")
+
+
+@dp.message(F.photo)
+async def handle_receipt_photo(message: tg_types.Message):
+    await _process_dm_receipt(message, message.photo[-1], "image/jpeg")
+
+
+@dp.message(F.document)
+async def handle_receipt_document(message: tg_types.Message):
+    mime = message.document.mime_type or ""
+    if not mime.startswith("image/"):
+        await message.answer("⚠️ Zəhmət olmasa çekin şəklini (foto və ya şəkil faylı) göndərin.")
+        return
+    await _process_dm_receipt(message, message.document, mime)
+
+
+app = FastAPI(title="Order-inator Agent")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_webapp():
+    for candidate in (
+        os.path.join(BASE_DIR, "templates", "index.html"),
+        os.path.join(os.getcwd(), "templates", "index.html"),
+    ):
+        if os.path.exists(candidate):
+            with open(candidate, "r", encoding="utf-8") as f:
+                return HTMLResponse(content=f.read())
+    raise HTTPException(status_code=500, detail="templates/index.html tapılmadı")
+
+
+@app.get("/api/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "gemini_configured": bool(GEMINI_API_KEY),
+        "bot_configured": bool(BOT_TOKEN),
     }
-    .card {
-      background-color: var(--tg-theme-secondary-bg-color, #1e293b);
-    }
-  </style>
-</head>
-<body class="p-4 max-w-lg mx-auto pb-20">
-  <header class="mb-5">
-    <h1 class="text-xl font-bold flex items-center gap-2">🧾 Order-inator AI</h1>
-    <p class="text-xs opacity-75 mt-1">Çeki kamera ilə çəkin və ya yükləyin, dostlarınızı və kimin nə yediyini yazın — agent hər porsiyanı yoxlayacaq.</p>
-  </header>
 
-  <section class="card rounded-2xl p-4 mb-4 shadow">
-    <label class="block text-sm font-semibold mb-3">1. Çekin şəkli</label>
 
-    <input id="cameraInput" type="file" accept="image/*" capture="environment" class="hidden" />
-    <input id="galleryInput" type="file" accept="image/*" class="hidden" />
+@app.post("/api/webhook")
+async def telegram_webhook(request: Request):
+    if not BOT_TOKEN:
+        return {"ok": False, "error": "BOT_TOKEN tapılmadı"}
+    bot = Bot(token=BOT_TOKEN)
+    try:
+        data = await request.json()
+        update = tg_types.Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot, update)
+        return {"ok": True}
+    finally:
+        await bot.session.close()
 
-    <div class="grid grid-cols-2 gap-2.5">
-      <button type="button" onclick="document.getElementById('cameraInput').click()"
-        class="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition">
-        📷 Kamera ilə çək
-      </button>
-      <button type="button" onclick="document.getElementById('galleryInput').click()"
-        class="flex items-center justify-center gap-1.5 bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition">
-        🖼️ Qalereyadan seç
-      </button>
-    </div>
 
-    <img id="receiptPreview" alt="Çek önizləməsi"
-      class="mt-3 max-h-44 w-full object-contain rounded-xl border border-slate-700 hidden" />
+@app.post("/api/parse", response_model=ParsedReceipt)
+async def parse_receipt_endpoint(file: UploadFile = File(...)):
+    if not client:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
+    image_bytes = await file.read()
+    mime_type = file.content_type or "image/jpeg"
+    try:
+        return extract_receipt_items(image_bytes, mime_type)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Çekin tanınması zamanı xəta: {e}")
 
-    <div id="parseStatus" class="text-xs text-emerald-400 mt-2.5 hidden">⏳ Süni intellekt yeməkləri və qiymətləri oxuyur...</div>
-  </section>
 
-  <section id="itemsSection" class="card rounded-2xl p-4 mb-4 shadow hidden">
-    <div class="flex justify-between items-center mb-3">
-      <h2 class="text-sm font-semibold">2. Çekdəki təamlar</h2>
-      <button onclick="addEmptyItem()" class="text-xs bg-slate-700 px-2.5 py-1 rounded-lg">+ Əlavə et</button>
-    </div>
-    <div id="itemsList" class="space-y-2"></div>
+@app.post("/api/calculate")
+async def calculate_split_endpoint(req: CalculateRequest):
+    if not client:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
 
-    <div class="mt-4 pt-3 border-t border-slate-700 flex items-center justify-between gap-2">
-      <label class="text-xs opacity-80">Servis haqqı / ƏDV (%):</label>
-      <input id="serviceFee" type="number" step="0.5" value="0"
-        class="w-20 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1 text-right text-sm" />
-    </div>
-  </section>
+    items_map = {item.id: item for item in req.items}
+    valid_names = list(dict.fromkeys([n.strip() for n in req.participants if n.strip()]))
 
-  <section id="peopleSection" class="card rounded-2xl p-4 mb-4 shadow hidden">
-    <div class="flex justify-between items-center mb-3">
-      <h2 class="text-sm font-semibold">3. Kim nə yeyib?</h2>
-      <button onclick="addPerson()" class="text-xs bg-emerald-600 text-white px-2.5 py-1 rounded-lg">+ İştirakçı</button>
-    </div>
-    <div id="peopleList" class="space-y-3"></div>
+    tool_trace: List[str] = ["extract_receipt_items (tamamlandı)"]
+    final_result: dict = {}
 
-    <button id="calcBtn" onclick="calculateSplit()"
-      class="w-full mt-4 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl transition">
-      Porsiyaları yoxla və hesabla
-    </button>
-  </section>
+    def audit_portions(allocations_json: str) -> dict:
+        tool_trace.append("audit_portions")
+        try:
+            allocations = json.loads(allocations_json)
+        except Exception as exc:
+            return {"status": "error", "message": f"Yanlış JSON formatı: {exc}"}
 
-  <section id="warningBox" class="bg-amber-950/90 border border-amber-500 text-amber-200 rounded-2xl p-4 mb-4 hidden">
-    <div class="font-semibold text-sm mb-1">⚠️ Hesablama dayandırıldı — bölüşdürülməmiş porsiyalar qalıb:</div>
-    <p id="warningText" class="text-xs leading-relaxed whitespace-pre-line"></p>
-  </section>
+        assigned_per_item = {item_id: 0.0 for item_id in items_map}
+        errors = []
 
-  <section id="resultSection" class="card rounded-2xl p-4 shadow hidden">
-    <div class="flex justify-between items-center mb-3">
-      <h2 class="text-base font-bold text-emerald-400">Yekun hesablama</h2>
-      <span id="grandTotalBadge" class="text-xs bg-emerald-900/60 text-emerald-300 px-2.5 py-1 rounded-full"></span>
-    </div>
-    <div id="resultList" class="space-y-3"></div>
-    <div id="traceBox" class="mt-3 text-[11px] opacity-60"></div>
+        for entry in allocations:
+            item_id = int(entry.get("item_id", -1))
+            portions = float(entry.get("portions", 0))
+            consumers = [c.strip() for c in entry.get("consumers", []) if c.strip()]
 
-    <button onclick="sendToTelegram()"
-      class="w-full mt-4 bg-sky-600 hover:bg-sky-500 text-white font-semibold py-2.5 rounded-xl transition">
-      📤 Nəticəni Telegram-a göndər
-    </button>
-  </section>
+            if item_id not in items_map:
+                errors.append(f"Naməlum item_id={item_id}")
+                continue
+            if portions <= 0 or not consumers:
+                errors.append(f"'{items_map[item_id].name}' üçün porsiya və adları qeyd edin")
+                continue
 
-  <script>
-    const tg = window.Telegram?.WebApp;
-    if (tg) tg.expand();
+            for c in consumers:
+                if c not in valid_names:
+                    valid_names.append(c)
 
-    let items = [];
-    let currency = "AZN";
-    let people = [
-      { name: "Əli", notes: "" },
-      { name: "Dost", notes: "" }
-    ];
-    let lastSummaryText = "";
+            assigned_per_item[item_id] += portions
 
-    function decodeBase64Utf8(urlSafeB64) {
-      const standardB64 = urlSafeB64.replace(/-/g, "+").replace(/_/g, "/");
-      const pad = standardB64.length % 4;
-      const padded = pad ? standardB64 + "=".repeat(4 - pad) : standardB64;
-      const binary = atob(padded);
-      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-      return new TextDecoder("utf-8").decode(bytes);
-    }
+        missing = []
+        overflow = []
+        for item_id, item in items_map.items():
+            diff = round(item.quantity - assigned_per_item[item_id], 4)
+            if diff > 0.001:
+                missing.append(
+                    {
+                        "item_id": item_id,
+                        "name": item.name,
+                        "total_portions": item.quantity,
+                        "assigned_portions": assigned_per_item[item_id],
+                        "remaining_portions": diff,
+                        "remaining_cost_azn": round(diff * item.unit_price, 2),
+                    }
+                )
+            elif diff < -0.001:
+                overflow.append(
+                    {
+                        "item_id": item_id,
+                        "name": item.name,
+                        "total_portions": item.quantity,
+                        "assigned_portions": assigned_per_item[item_id],
+                    }
+                )
 
-    window.addEventListener("DOMContentLoaded", () => {
-      const prefillParam = new URLSearchParams(window.location.search).get("prefill");
-      if (!prefillParam) return;
-      try {
-        const data = JSON.parse(decodeBase64Utf8(prefillParam));
-        items = data.items || [];
-        currency = data.currency || "AZN";
-        document.getElementById("serviceFee").value = data.service_fee_percent || 0;
+        if errors or missing or overflow:
+            return {
+                "status": "blocked",
+                "errors": errors,
+                "missing_items": missing,
+                "overflow_items": overflow,
+            }
 
-        renderItems();
-        renderPeople();
-        document.getElementById("itemsSection").classList.remove("hidden");
-        document.getElementById("peopleSection").classList.remove("hidden");
+        return {"status": "ok", "verified_allocations": allocations}
 
-        const status = document.getElementById("parseStatus");
-        status.textContent = `✅ Telegram-dan göndərilən çek yükləndi (${items.length} təam). İndi iştirakçıları qeyd edin.`;
-        status.classList.remove("hidden");
-      } catch (e) {
-        console.error("Prefill parse error:", e);
-      }
-    });
+    def calculate_final_split(verified_allocations_json: str) -> dict:
+        tool_trace.append("calculate_final_split")
+        allocations = json.loads(verified_allocations_json)
 
-    function compressImage(file, maxWidth = 1280, quality = 0.8) {
-      return new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-          const scale = Math.min(1, maxWidth / img.width);
-          const canvas = document.createElement("canvas");
-          canvas.width = img.width * scale;
-          canvas.height = img.height * scale;
-          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob((blob) => resolve(blob), "image/jpeg", quality);
-        };
-        img.src = URL.createObjectURL(file);
-      });
-    }
+        all_people = list(valid_names)
+        for entry in allocations:
+            for c in entry.get("consumers", []):
+                name = c.strip()
+                if name and name not in all_people:
+                    all_people.append(name)
 
-    async function handleFileSelected(file) {
-      if (!file) return;
+        subtotals = {name: 0.0 for name in all_people}
+        details = {name: [] for name in all_people}
 
-      const preview = document.getElementById("receiptPreview");
-      preview.src = URL.createObjectURL(file);
-      preview.classList.remove("hidden");
+        for entry in allocations:
+            item = items_map[int(entry["item_id"])]
+            portions = float(entry["portions"])
+            consumers = [c.strip() for c in entry["consumers"] if c.strip()]
+            cost_block = portions * item.unit_price
+            share_per_person = cost_block / len(consumers)
 
-      const status = document.getElementById("parseStatus");
-      status.textContent = "⏳ Süni intellekt çeki təhlil edir və təamları ayırır...";
-      status.classList.remove("hidden");
+            for person in consumers:
+                subtotals[person] += share_per_person
+                label = f"{item.name}"
+                if portions != 1:
+                    label += f" ({portions:g} pors.)"
+                if len(consumers) > 1:
+                    label += f" [{len(consumers)} nəfərə]"
+                details[person].append(
+                    {"label": label, "amount": round(share_per_person, 2)}
+                )
 
-      try {
-        const compressed = await compressImage(file);
-        const formData = new FormData();
-        formData.append("file", compressed, "receipt.jpg");
+        multiplier = 1.0 + (req.service_fee_percent / 100.0)
+        expected_grand_total = round(
+            sum(i.quantity * i.unit_price for i in req.items) * multiplier, 2
+        )
 
-        const res = await fetch("/api/parse", { method: "POST", body: formData });
-        const rawText = await res.text();
-        let data;
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          throw new Error(`Server xətası (${res.status}): ${rawText.slice(0, 120)}`);
+        people_results = []
+        running_total = 0.0
+        for name in all_people:
+            sub = round(subtotals[name], 2)
+            total = round(subtotals[name] * multiplier, 2)
+            running_total = round(running_total + total, 2)
+            people_results.append(
+                {
+                    "name": name,
+                    "subtotal": sub,
+                    "service_fee": round(total - sub, 2),
+                    "total": total,
+                    "items": details[name],
+                }
+            )
+
+        drift = round(expected_grand_total - running_total, 2)
+        if abs(drift) >= 0.01 and people_results:
+            richest = max(people_results, key=lambda x: x["total"])
+            richest["total"] = round(richest["total"] + drift, 2)
+
+        nonlocal final_result
+        final_result = {
+            "status": "success",
+            "currency": "AZN",
+            "service_fee_percent": req.service_fee_percent,
+            "grand_total": expected_grand_total,
+            "people": people_results,
+            "tool_trace": tool_trace,
         }
-        if (!res.ok) throw new Error(data.detail || "Server xətası");
+        return final_result
 
-        items = data.items || [];
-        currency = data.currency || "AZN";
-        document.getElementById("serviceFee").value = data.service_fee_percent || 0;
-
-        renderItems();
-        renderPeople();
-        document.getElementById("itemsSection").classList.remove("hidden");
-        document.getElementById("peopleSection").classList.remove("hidden");
-        status.textContent = `✅ Tanınan təam sayı: ${items.length}`;
-      } catch (err) {
-        status.textContent = "❌ " + err.message;
-      }
-    }
-
-    document.getElementById("cameraInput").addEventListener("change", (e) => handleFileSelected(e.target.files[0]));
-    document.getElementById("galleryInput").addEventListener("change", (e) => handleFileSelected(e.target.files[0]));
-
-    function renderItems() {
-      const container = document.getElementById("itemsList");
-      container.innerHTML = items.map((item, idx) => `
-        <div class="bg-slate-800/80 border border-slate-700 rounded-xl p-2.5 flex items-center gap-2 text-xs">
-          <input value="${item.name}" onchange="items[${idx}].name = this.value"
-            class="flex-1 bg-transparent font-medium focus:outline-none" />
-          <input type="number" step="0.5" value="${item.quantity}" onchange="items[${idx}].quantity = parseFloat(this.value)"
-            class="w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-center" title="Porsiya sayı" />
-          <span class="opacity-60">×</span>
-          <input type="number" step="0.01" value="${item.unit_price}" onchange="items[${idx}].unit_price = parseFloat(this.value)"
-            class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right" title="1 porsiyanın qiyməti" />
-          <span class="opacity-75">${currency}</span>
-        </div>
-      `).join("");
-    }
-
-    function addEmptyItem() {
-      const nextId = items.length ? Math.max(...items.map(i => i.id)) + 1 : 1;
-      items.push({ id: nextId, name: "Yeni təam", quantity: 1, unit_price: 0 });
-      renderItems();
-    }
-
-    function renderPeople() {
-      const container = document.getElementById("peopleList");
-      container.innerHTML = people.map((p, idx) => `
-        <div class="bg-slate-800/80 border border-slate-700 rounded-xl p-3 space-y-2">
-          <div class="flex gap-2">
-            <input value="${p.name}" placeholder="Ad" onchange="people[${idx}].name = this.value"
-              class="w-1/3 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-semibold" />
-            <input value="${p.notes}" placeholder="Məs: burger, 2 düyü, pizza Əli ilə yarıbayarı"
-              oninput="people[${idx}].notes = this.value"
-              class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs" />
-          </div>
-        </div>
-      `).join("");
-    }
-
-    function addPerson() {
-      people.push({ name: `İştirakçı ${people.length + 1}`, notes: "" });
-      renderPeople();
-    }
-
-    async function calculateSplit() {
-      const btn = document.getElementById("calcBtn");
-      const warnBox = document.getElementById("warningBox");
-      const resBox = document.getElementById("resultSection");
-      warnBox.classList.add("hidden");
-      resBox.classList.add("hidden");
-
-      btn.disabled = true;
-      btn.textContent = "⏳ Agent porsiyaları yoxlayır...";
-
-      try {
-        const payload = {
-          items,
-          service_fee_percent: parseFloat(document.getElementById("serviceFee").value) || 0,
-          currency,
-          people,
-          telegram_user_id: tg?.initDataUnsafe?.user?.id || null
-        };
-
-        const res = await fetch("/api/calculate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const rawText = await res.text();
-        let data;
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          throw new Error(`Server xətası (${res.status}): ${rawText.slice(0, 120)}`);
-        }
-
-        if (!res.ok) {
-          throw new Error(data.detail || "Hesablama xətası");
-        }
-
-        if (data.status === "incomplete") {
-          document.getElementById("warningText").textContent = data.message;
-          warnBox.classList.remove("hidden");
-          return;
-        }
-
-        if (data.status === "success") {
-          renderResults(data);
-        }
-      } catch (err) {
-        alert("Xəta: " + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Porsiyaları yoxla və hesabla";
-      }
-    }
-
-    function renderResults(data) {
-      const list = document.getElementById("resultList");
-      document.getElementById("grandTotalBadge").textContent =
-        `Cəmi: ${data.grand_total} ${data.currency} (+${data.service_fee_percent}%)`;
-
-      let textLines = [`🧾 Çek üzrə yekun hesab (+${data.service_fee_percent}% servis haqqı daxil):\n`];
-
-      list.innerHTML = data.people.map(p => {
-        const itemsHtml = p.items.map(i => `<li>• ${i.label}: ${i.amount} ${data.currency}</li>`).join("");
-        textLines.push(`👤 ${p.name}: ${p.total} ${data.currency} (təamlar: ${p.subtotal} + servis: ${p.service_fee})`);
-        return `
-          <div class="bg-slate-800/90 border border-slate-700 rounded-xl p-3">
-            <div class="flex justify-between font-bold text-sm">
-              <span>${p.name}</span>
-              <span class="text-emerald-400">${p.total} ${data.currency}</span>
-            </div>
-            <ul class="text-xs opacity-80 mt-1.5 space-y-0.5">${itemsHtml}</ul>
-            <div class="text-[11px] opacity-60 mt-1.5">
-              Təamlar: ${p.subtotal} + servis haqqı (${data.service_fee_percent}%): ${p.service_fee} ${data.currency}
-            </div>
-          </div>
-        `;
-      }).join("");
-
-      lastSummaryText = textLines.join("\n");
-      document.getElementById("traceBox").textContent = "Agentin addımları: " + data.tool_trace.join(" → ");
-      document.getElementById("resultSection").classList.remove("hidden");
-    }
-
-    async function sendToTelegram() {
-      const userId = tg?.initDataUnsafe?.user?.id;
-      if (!userId) {
-        navigator.clipboard?.writeText(lastSummaryText);
-        alert("Avtomatik göndərmək üçün tətbiqi Telegram daxilində açın. Mətn mübadilə buferinə kopyalandı!");
-        return;
-      }
-      await fetch("/api/send-to-chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ telegram_user_id: userId, summary_text: lastSummaryText })
-      });
-      tg.close();
-    }
-  </script>
-</body>
-</html>
+    system_prompt = (
+        "Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. Bütün məbləğlər AZN (manat) ilə hesablanır.\n"
+        "Sənə hər bir təam və onun yanındakı `assigned_to` xanasında yazılmış adlar siyahısı verilib.\n"
+        "Fəaliyyət alqoritmin:\n"
+        "1. Hər təam üçün `assigned_to` xanasını oxu:\n"
+        "   - Əgər adlar vergüllə yazılıbsa (məs: 'Əli, Murad'), həmin təamın bütün porsiyalarını (quantity) bu şəxslər arasında bərabər böl.\n"
+        "   - Əgər 'Hamı' yazılıbsa, `participants` siyahısındakı bütün iştirakçıları consumers kimi götür.\n"
+        "   - Əgər porsiya sayı göstərilibsə (məs: 'Əli (2), Murad (1)'), uyğun olaraq 2 ayrı qeyd yarat.\n"
+        "   - Əgər `assigned_to` boşdursa, həmin təam üçün he
