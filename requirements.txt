@@ -1,7 +1,7 @@
 fastapi
-aiogram
+aiogram>=3.4
 google-genai
-pydantic
-python-multipart
+pydantic>=2
 python-dotenv
+python-multipart
 httpx
