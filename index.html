@@ -1,23 +1,251 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Order-inator Mini App</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <style>
-        body { font-family: sans-serif; padding: 20px; }
-        .button { background: #0088cc; color: white; padding: 10px; border-radius: 5px; text-align: center; }
-    </style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Order-inator — Сплиттер чеков</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {
+      background-color: var(--tg-theme-bg-color, #0f172a);
+      color: var(--tg-theme-text-color, #f8fafc);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      background-color: var(--tg-theme-secondary-bg-color, #1e293b);
+    }
+  </style>
 </head>
-<body>
-    <h1>Order-inator</h1>
-    <div id="user-info"></div>
-    <div class="button" onclick="Telegram.WebApp.close()">Close App</div>
-    <script>
-        const tg = window.Telegram.WebApp;
-        tg.expand();
-        document.getElementById('user-info').innerText = `Hello, ${tg.initDataUnsafe.user?.first_name || 'Guest'}!`;
-    </script>
+<body class="p-4 max-w-lg mx-auto pb-20">
+  <header class="mb-5">
+    <h1 class="text-xl font-bold flex items-center gap-2">🧾 Order-inator AI</h1>
+    <p class="text-xs opacity-75 mt-1">Загрузи чек, впиши друзей и кто что ел — агент проверит каждую порцию.</p>
+  </header>
+
+  <section class="card rounded-2xl p-4 mb-4 shadow">
+    <label class="block text-sm font-semibold mb-2">1. Фото чека</label>
+    <input id="receiptFile" type="file" accept="image/*"
+      class="block w-full text-sm file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-emerald-600 file:text-white file:font-medium hover:file:bg-emerald-500 cursor-pointer" />
+    <div id="parseStatus" class="text-xs text-emerald-400 mt-2 hidden">⏳ ИИ распознает блюда и цены...</div>
+  </section>
+
+  <section id="itemsSection" class="card rounded-2xl p-4 mb-4 shadow hidden">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-sm font-semibold">2. Блюда из чека</h2>
+      <button onclick="addEmptyItem()" class="text-xs bg-slate-700 px-2.5 py-1 rounded-lg">+ Блюдо</button>
+    </div>
+    <div id="itemsList" class="space-y-2"></div>
+
+    <div class="mt-4 pt-3 border-t border-slate-700 flex items-center justify-between gap-2">
+      <label class="text-xs opacity-80">Сервисный сбор / НДС (%):</label>
+      <input id="serviceFee" type="number" step="0.5" value="0"
+        class="w-20 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1 text-right text-sm" />
+    </div>
+  </section>
+
+  <section id="peopleSection" class="card rounded-2xl p-4 mb-4 shadow hidden">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-sm font-semibold">3. Кто что ел?</h2>
+      <button onclick="addPerson()" class="text-xs bg-emerald-600 text-white px-2.5 py-1 rounded-lg">+ Человек</button>
+    </div>
+    <div id="peopleList" class="space-y-3"></div>
+
+    <button id="calcBtn" onclick="calculateSplit()"
+      class="w-full mt-4 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl transition">
+      Проверить порции и рассчитать
+    </button>
+  </section>
+
+  <section id="warningBox" class="bg-amber-950/90 border border-amber-500 text-amber-200 rounded-2xl p-4 mb-4 hidden">
+    <div class="font-semibold text-sm mb-1">⚠️ Расчет остановлен — остались порции:</div>
+    <p id="warningText" class="text-xs leading-relaxed whitespace-pre-line"></p>
+  </section>
+
+  <section id="resultSection" class="card rounded-2xl p-4 shadow hidden">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-base font-bold text-emerald-400">Итоговый расчет</h2>
+      <span id="grandTotalBadge" class="text-xs bg-emerald-900/60 text-emerald-300 px-2.5 py-1 rounded-full"></span>
+    </div>
+    <div id="resultList" class="space-y-3"></div>
+    <div id="traceBox" class="mt-3 text-[11px] opacity-60"></div>
+
+    <button onclick="sendToTelegram()"
+      class="w-full mt-4 bg-sky-600 hover:bg-sky-500 text-white font-semibold py-2.5 rounded-xl transition">
+      📤 Отправить итог в Telegram
+    </button>
+  </section>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) tg.expand();
+
+    let items = [];
+    let currency = "AZN";
+    let people = [
+      { name: "Али", notes: "" },
+      { name: "Друг", notes: "" }
+    ];
+    let lastSummaryText = "";
+
+    document.getElementById("receiptFile").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const status = document.getElementById("parseStatus");
+      status.textContent = "⏳ ИИ анализирует чек и делит позиции...";
+      status.classList.remove("hidden");
+
+      const formData = new FormData();
+      formData.append("file", file);
+
+      try {
+        const res = await fetch("/api/parse", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Ошибка сервера");
+
+        items = data.items || [];
+        currency = data.currency || "AZN";
+        document.getElementById("serviceFee").value = data.service_fee_percent || 0;
+
+        renderItems();
+        renderPeople();
+        document.getElementById("itemsSection").classList.remove("hidden");
+        document.getElementById("peopleSection").classList.remove("hidden");
+        status.textContent = `✅ Распознано позиций: ${items.length}`;
+      } catch (err) {
+        status.textContent = "❌ " + err.message;
+      }
+    });
+
+    function renderItems() {
+      const container = document.getElementById("itemsList");
+      container.innerHTML = items.map((item, idx) => `
+        <div class="bg-slate-800/80 border border-slate-700 rounded-xl p-2.5 flex items-center gap-2 text-xs">
+          <input value="${item.name}" onchange="items[${idx}].name = this.value"
+            class="flex-1 bg-transparent font-medium focus:outline-none" />
+          <input type="number" step="0.5" value="${item.quantity}" onchange="items[${idx}].quantity = parseFloat(this.value)"
+            class="w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-center" title="Порций" />
+          <span class="opacity-60">×</span>
+          <input type="number" step="0.01" value="${item.unit_price}" onchange="items[${idx}].unit_price = parseFloat(this.value)"
+            class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right" title="Цена за 1 порцию" />
+          <span class="opacity-75">${currency}</span>
+        </div>
+      `).join("");
+    }
+
+    function addEmptyItem() {
+      const nextId = items.length ? Math.max(...items.map(i => i.id)) + 1 : 1;
+      items.push({ id: nextId, name: "Новое блюдо", quantity: 1, unit_price: 0 });
+      renderItems();
+    }
+
+    function renderPeople() {
+      const container = document.getElementById("peopleList");
+      container.innerHTML = people.map((p, idx) => `
+        <div class="bg-slate-800/80 border border-slate-700 rounded-xl p-3 space-y-2">
+          <div class="flex gap-2">
+            <input value="${p.name}" placeholder="Имя" onchange="people[${idx}].name = this.value"
+              class="w-1/3 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-semibold" />
+            <input value="${p.notes}" placeholder="Напр: бургер, 2 риса, пицца с Али"
+              oninput="people[${idx}].notes = this.value"
+              class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs" />
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function addPerson() {
+      people.push({ name: `Участник ${people.length + 1}`, notes: "" });
+      renderPeople();
+    }
+
+    async function calculateSplit() {
+      const btn = document.getElementById("calcBtn");
+      const warnBox = document.getElementById("warningBox");
+      const resBox = document.getElementById("resultSection");
+      warnBox.classList.add("hidden");
+      resBox.classList.add("hidden");
+
+      btn.disabled = true;
+      btn.textContent = "⏳ Агент проверяет порции...";
+
+      try {
+        const payload = {
+          items,
+          service_fee_percent: parseFloat(document.getElementById("serviceFee").value) || 0,
+          currency,
+          people,
+          telegram_user_id: tg?.initDataUnsafe?.user?.id || null
+        };
+
+        const res = await fetch("/api/calculate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+
+        if (data.status === "incomplete") {
+          document.getElementById("warningText").textContent = data.message;
+          warnBox.classList.remove("hidden");
+          return;
+        }
+
+        if (data.status === "success") {
+          renderResults(data);
+        }
+      } catch (err) {
+        alert("Ошибка: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Проверить порции и рассчитать";
+      }
+    }
+
+    function renderResults(data) {
+      const list = document.getElementById("resultList");
+      document.getElementById("grandTotalBadge").textContent =
+        `Всего: ${data.grand_total} ${data.currency} (+${data.service_fee_percent}%)`;
+
+      let textLines = [`🧾 Итог по чеку (с учетом +${data.service_fee_percent}%):\n`];
+
+      list.innerHTML = data.people.map(p => {
+        const itemsHtml = p.items.map(i => `<li>• ${i.label}: ${i.amount} ${data.currency}</li>`).join("");
+        textLines.push(`👤 ${p.name}: ${p.total} ${data.currency} (блюда: ${p.subtotal} + сбор: ${p.service_fee})`);
+        return `
+          <div class="bg-slate-800/90 border border-slate-700 rounded-xl p-3">
+            <div class="flex justify-between font-bold text-sm">
+              <span>${p.name}</span>
+              <span class="text-emerald-400">${p.total} ${data.currency}</span>
+            </div>
+            <ul class="text-xs opacity-80 mt-1.5 space-y-0.5">${itemsHtml}</ul>
+            <div class="text-[11px] opacity-60 mt-1.5">
+              Блюда: ${p.subtotal} + сбор (${data.service_fee_percent}%): ${p.service_fee} ${data.currency}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      lastSummaryText = textLines.join("\n");
+      document.getElementById("traceBox").textContent = "Шаги агента: " + data.tool_trace.join(" → ");
+      document.getElementById("resultSection").classList.remove("hidden");
+    }
+
+    async function sendToTelegram() {
+      const userId = tg?.initDataUnsafe?.user?.id;
+      if (!userId) {
+        navigator.clipboard?.writeText(lastSummaryText);
+        alert("Откройте приложение внутри Telegram для авто-отправки. Текст скопирован в буфер обмена!");
+        return;
+      }
+      await fetch("/api/send-to-chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegram_user_id: userId, summary_text: lastSummaryText })
+      });
+      tg.close();
+    }
+  </script>
 </body>
 </html>
