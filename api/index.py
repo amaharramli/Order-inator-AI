@@ -44,6 +44,30 @@ FALLBACK_CODES = {404, 429, 500, 502, 503, 504}
 
 FRIENDLY_PARSE_ERROR = "Çek tanınmadı. Bir az sonra yenidən cəhd edin və ya daha aydın şəkil yükləyin."
 FRIENDLY_CALC_ERROR = "Hesablama zamanı xəta baş verdi. Bir az sonra yenidən cəhd edin."
+# Временно True: добавляет в сообщение об ошибке короткую техническую причину. После отладки поставьте False.
+SHOW_ERROR_DETAILS = True
+
+
+def _short_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".replace("\n", " ")
+    return text[:220]
+
+
+def _as_json(value):
+    """Принимает JSON-строку, список или словарь (модель иногда передаёт не строку) и возвращает список распределений."""
+    if isinstance(value, dict):
+        for key in ("verified_allocations", "allocations"):
+            if isinstance(value.get(key), list):
+                return value[key]
+        return value
+    if isinstance(value, list):
+        return value
+    parsed = json.loads(value)
+    if isinstance(parsed, dict):
+        for key in ("verified_allocations", "allocations"):
+            if isinstance(parsed.get(key), list):
+                return parsed[key]
+    return parsed
 
 
 class ExtractedItem(BaseModel):
@@ -378,7 +402,9 @@ async def calculate_split_endpoint(req: CalculateRequest):
         """Porsiya bölgüsünü yoxlayır. allocations_json: [{"item_id": 1, "portions": 1.0, "consumers": ["Əli"]}] formatında JSON sətri."""
         tool_trace.append("audit_portions")
         try:
-            allocations = json.loads(allocations_json)
+            allocations = _as_json(allocations_json)
+            if not isinstance(allocations, list):
+                raise ValueError("massiv gözlənilirdi")
         except Exception as exc:
             return {"status": "error", "message": f"Yanlış JSON formatı: {exc}"}
 
@@ -442,7 +468,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
     def calculate_final_split(verified_allocations_json: str) -> dict:
         """Yoxlanılmış bölgü əsasında yekun hesabı çıxarır. verified_allocations_json: audit_portions-dan qayıdan verified_allocations massivi (JSON sətri)."""
         tool_trace.append("calculate_final_split")
-        allocations = json.loads(verified_allocations_json)
+        allocations = _as_json(verified_allocations_json)
 
         all_people = list(valid_names)
         for entry in allocations:
@@ -573,10 +599,17 @@ async def calculate_split_endpoint(req: CalculateRequest):
                 fn_responses.append(
                     types.Part.from_function_response(name=fc.name, response=res)
                 )
+            if final_result:
+                return final_result
             contents.append(types.Content(role="user", parts=fn_responses))
-    except Exception:
+    except Exception as exc:
         logger.exception("/api/calculate failed")
-        raise HTTPException(status_code=502, detail=FRIENDLY_CALC_ERROR)
+        if final_result:
+            return final_result
+        detail = FRIENDLY_CALC_ERROR
+        if SHOW_ERROR_DETAILS:
+            detail += f" [{_short_error(exc)}]"
+        raise HTTPException(status_code=502, detail=detail)
 
     if final_result:
         return final_result
