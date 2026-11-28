@@ -60,16 +60,16 @@ async def cmd_start(message: tg_types.Message):
         inline_keyboard=[
             [
                 tg_types.InlineKeyboardButton(
-                    text="🧾 Открыть сплиттер чеков",
+                    text="🧾 Hesab bölüşdürücünü aç",
                     web_app=tg_types.WebAppInfo(url=WEBAPP_URL),
                 )
             ]
         ]
     )
     await message.answer(
-        "Привет! Я Order-inator — ИИ-агент для честного деления чеков.\n\n"
-        "Нажми кнопку ниже, загрузи фото чека, впиши друзей и кто что ел — "
-        "я проверю, чтобы не осталось ни одной «висящей» порции.",
+        "Salam! Mən Order-inator — restoran hesablarını ədalətli bölüşdürən süni intellekt agentiyəm.\n\n"
+        "Aşağıdakı düyməyə toxunun, çekin şəklini yükləyin, dostlarınızı və kimin nə yediyini yazın — "
+        "heç bir «havada qalan» porsiya qalmaması üçün hər şeyi dəqiq yoxlayacağam.",
         reply_markup=keyboard,
     )
 
@@ -89,12 +89,12 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
-                "Извлеки все позиции блюд и напитков из этого чека. "
-                "Если блюдо заказано несколько раз (например, 'Рис 4x20.00' или 'Рис (4)'), "
-                "укажи quantity=4 и unit_price=5.00 (цену за ОДНУ порцию). "
-                "Не включай строки 'Итого', 'Subtotal', 'Налог', 'Сервис' в список items — "
-                "если в чеке есть процент за обслуживание (Servis haqqı / Service charge / НДС), "
-                "запиши его числом в service_fee_percent. Присвой id по порядку с 1."
+                "Bu çekdəki bütün yemək və içki mövqelərini çıxar. "
+                "Əgər yemək bir neçə dəfə sifariş edilibsə (məsələn, 'Düyü 4x20.00' və ya 'Düyü (4)'), "
+                "quantity=4 və unit_price=5.00 (BİR porsiyanın qiyməti) kimi göstər. "
+                "'Cəmi', 'Yekun', 'Subtotal', 'Vergi', 'Servis' sətirlərini items siyahısına daxil etmə — "
+                "əgər çekdə xidmət haqqı faizi (Servis haqqı / Service charge / ƏDV) varsa, "
+                "onu rəqəm kimi service_fee_percent sahəsinə yaz. id-ləri 1-dən başlayaraq ardıcıl təyin et."
             ),
         ],
         config=types.GenerateContentConfig(
@@ -114,7 +114,7 @@ async def serve_webapp():
 @app.post("/api/webhook")
 async def telegram_webhook(request: Request):
     if not BOT_TOKEN:
-        return {"ok": False, "error": "BOT_TOKEN missing"}
+        return {"ok": False, "error": "BOT_TOKEN tapılmadı"}
     bot = Bot(token=BOT_TOKEN)
     try:
         data = await request.json()
@@ -128,26 +128,26 @@ async def telegram_webhook(request: Request):
 @app.post("/api/parse", response_model=ParsedReceipt)
 async def parse_receipt_endpoint(file: UploadFile = File(...)):
     if not client:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY не задан")
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
     image_bytes = await file.read()
     mime_type = file.content_type or "image/jpeg"
     try:
         return extract_receipt_items(image_bytes, mime_type)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка распознавания чека: {e}")
+        raise HTTPException(status_code=500, detail=f"Çekin tanınması zamanı xəta: {e}")
 
 
 @app.post("/api/calculate")
 async def calculate_split_endpoint(req: CalculateRequest):
     if not client:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY не задан")
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY təyin edilməyib")
 
     items_map = {item.id: item for item in req.items}
     valid_names = [p.name.strip() for p in req.people if p.name.strip()]
     if not valid_names:
-        raise HTTPException(status_code=400, detail="Добавьте хотя бы одного человека")
+        raise HTTPException(status_code=400, detail="Ən azı bir iştirakçı əlavə edin")
 
-    tool_trace: List[str] = ["extract_receipt_items (completed)"]
+    tool_trace: List[str] = ["extract_receipt_items (tamamlandı)"]
     final_result: dict = {}
 
     def audit_portions(allocations_json: str) -> dict:
@@ -155,7 +155,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
         try:
             allocations = json.loads(allocations_json)
         except Exception as exc:
-            return {"status": "error", "message": f"Некорректный JSON: {exc}"}
+            return {"status": "error", "message": f"Yanlış JSON formatı: {exc}"}
 
         assigned_per_item = {item_id: 0.0 for item_id in items_map}
         errors = []
@@ -166,14 +166,14 @@ async def calculate_split_endpoint(req: CalculateRequest):
             consumers = [c.strip() for c in entry.get("consumers", []) if c.strip()]
 
             if item_id not in items_map:
-                errors.append(f"Неизвестный item_id={item_id}")
+                errors.append(f"Naməlum item_id={item_id}")
                 continue
             if portions <= 0 or not consumers:
-                errors.append(f"Укажите порции и участников для item_id={item_id}")
+                errors.append(f"item_id={item_id} üçün porsiya və iştirakçıları qeyd edin")
                 continue
             for c in consumers:
                 if c not in valid_names:
-                    errors.append(f"Участник '{c}' отсутствует в списке: {valid_names}")
+                    errors.append(f"'{c}' adlı iştirakçı siyahıda yoxdur: {valid_names}")
 
             assigned_per_item[item_id] += portions
 
@@ -230,9 +230,9 @@ async def calculate_split_endpoint(req: CalculateRequest):
                 subtotals[person] += share_per_person
                 label = f"{item.name}"
                 if portions != 1:
-                    label += f" ({portions:g} порц.)"
+                    label += f" ({portions:g} pors.)"
                 if len(consumers) > 1:
-                    label += f" [на {len(consumers)}-х]"
+                    label += f" [{len(consumers)} nəfərə]"
                 details[person].append(
                     {"label": label, "amount": round(share_per_person, 2)}
                 )
@@ -275,15 +275,15 @@ async def calculate_split_endpoint(req: CalculateRequest):
         return final_result
 
     system_prompt = (
-        "Ты — точный ИИ-агент для деления ресторанных чеков. "
-        "Тебе дан список позиций из чека (с id, названием и количеством порций) и заметки каждого участника.\n"
-        "Твой алгоритм действий:\n"
-        "1. Сопоставь заметки людей с позициями чека (учитывай опечатки, сокращения, 'пополам с X', 'на всех').\n"
-        "2. ОБЯЗАТЕЛЬНО вызови инструмент `audit_portions`, передав полный JSON распределения.\n"
-        "3. Если `audit_portions` вернул status='blocked' (остались нераспределенные порции или перебор), "
-        "НЕ вызывай `calculate_final_split` — сразу остановись и вежливо напиши на русском языке, "
-        "какие именно блюда и сколько порций еще не распределены.\n"
-        "4. Только если `audit_portions` вернул status='ok', вызови `calculate_final_split`."
+        "Sən restoran çeklərini dəqiq bölüşdürən süni intellekt agentisən. "
+        "Sənə çekdəki təamların siyahısı (id, ad və porsiya sayı) və hər bir iştirakçının qeydləri verilib.\n"
+        "Fəaliyyət alqoritmin:\n"
+        "1. İştirakçıların qeydlərini çekdəki təamlarla uyğunlaşdır (hərf səhvlərini, qısaltmaları, 'X ilə yarıbayarı', 'hamıya' ifadələrini nəzərə al).\n"
+        "2. MÜTLƏQ `audit_portions` alətini çağır və tam bölüşdürmə JSON-unu ötür.\n"
+        "3. Əgər `audit_portions` status='blocked' qaytararsa (bölüşdürülməmiş və ya artıq porsiya varsa), "
+        "`calculate_final_split` alətini ÇAĞIRMA — dərhal dayan və Azərbaycan dilində nəzakətlə "
+        "hansı yeməklərin və neçə porsiyanın hələ bölüşdürülmədiyini yaz.\n"
+        "4. Yalnız `audit_portions` status='ok' qaytardıqda `calculate_final_split` alətini çağır."
     )
 
     user_payload = json.dumps(
@@ -331,13 +331,13 @@ async def calculate_split_endpoint(req: CalculateRequest):
 
     if final_result:
         return final_result
-    return {"status": "incomplete", "message": "Не удалось завершить расчет.", "tool_trace": tool_trace}
+    return {"status": "incomplete", "message": "Hesablamanı tamamlamaq mümkün olmadı.", "tool_trace": tool_trace}
 
 
 @app.post("/api/send-to-chat")
 async def send_to_chat(req: SendToChatRequest):
     if not BOT_TOKEN:
-        raise HTTPException(status_code=500, detail="BOT_TOKEN не задан")
+        raise HTTPException(status_code=500, detail="BOT_TOKEN təyin edilməyib")
     bot = Bot(token=BOT_TOKEN)
     try:
         await bot.send_message(chat_id=req.telegram_user_id, text=req.summary_text)
