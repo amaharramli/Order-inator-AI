@@ -1,21 +1,551 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Order-inator AI</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    html, body { background: #0f1729; color: #e5e7eb; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; padding-bottom: env(safe-area-inset-bottom, 0px); }
+    .card { background: #1e293b; border-radius: 1.25rem; padding: 1.25rem; }
+    .field { width: 100%; background: #0f1729; border: 1px solid #334155; border-radius: .75rem; padding: .55rem .75rem; color: #f1f5f9; outline: none; }
+    .field:focus { border-color: #4ade80; }
+    .btn { border-radius: .85rem; padding: .8rem 1rem; font-weight: 700; transition: opacity .15s; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-green { background: #3f9c6c; color: #fff; }
+    .btn-slate { background: #334155; color: #fff; }
+    .chip { border: 1px solid #475569; border-radius: 999px; padding: .2rem .7rem; font-size: .8rem; background: #0f1729; color: #cbd5e1; }
+    .chip.active { background: #3f9c6c; border-color: #3f9c6c; color: #fff; }
+    .hidden-input { display: none; }
+  </style>
+</head>
+<body>
+  <div class="max-w-xl mx-auto px-4 py-6 space-y-5">
+    <header>
+      <h1 class="text-3xl font-extrabold">🧾 Order-inator AI</h1>
+      <p class="text-slate-300 mt-2">Çeki çəkin və ya yükləyin, sonra hər təamın yanındakı xanada kimin yediyini seçin — agent bütün porsiyaları dəqiq hesablayacaq.</p>
+    </header>
+
+    <!-- 1. Çekin şəkli -->
+    <section class="card space-y-4">
+      <h2 class="text-xl font-bold">1. Çekin şəkli</h2>
+      <div class="grid grid-cols-2 gap-3">
+        <button id="cameraBtn" class="btn btn-green" type="button">📷 Kamera ilə çək</button>
+        <button id="galleryBtn" class="btn btn-slate" type="button">🖼️ Qalereyadan seç</button>
+      </div>
+      <input id="cameraInput" class="hidden-input" type="file" accept="image/*" capture="environment" />
+      <input id="galleryInput" class="hidden-input" type="file" accept="image/*" />
+      <div id="previewBox" class="hidden rounded-2xl border border-slate-600 overflow-hidden flex justify-center bg-slate-800">
+        <img id="previewImg" alt="Çekin önizləməsi" class="max-h-80 object-contain" />
+      </div>
+      <p id="parseStatus" class="text-sm"></p>
+    </section>
+
+    <!-- 2. İştirakçılar -->
+    <section class="card space-y-3">
+      <h2 class="text-xl font-bold">2. İştirakçılar</h2>
+      <div id="participantList" class="flex flex-wrap gap-2"></div>
+      <div class="flex gap-2">
+        <input id="participantInput" class="field" type="text" placeholder="Ad əlavə et" maxlength="40" />
+        <button id="addParticipantBtn" class="btn btn-slate" type="button">Əlavə et</button>
+      </div>
+    </section>
+
+    <!-- 3. Təamlar -->
+    <section id="itemsSection" class="card space-y-4 hidden">
+      <h2 class="text-xl font-bold">3. Təamlar və bölgü</h2>
+      <div class="grid grid-cols-2 gap-3">
+        <label class="block text-sm text-slate-300">Valyuta
+          <input id="currencyInput" class="field mt-1" type="text" value="AZN" maxlength="5" />
+        </label>
+        <label class="block text-sm text-slate-300">Servis haqqı / ƏDV (%)
+          <input id="serviceFee" class="field mt-1" type="number" step="0.5" min="0" value="0" inputmode="decimal" />
+        </label>
+      </div>
+      <div id="itemsList" class="space-y-3"></div>
+      <button id="addItemBtn" class="btn btn-slate w-full" type="button">➕ Təam əlavə et</button>
+      <button id="calcBtn" class="btn btn-green w-full" type="button">🧮 Hesabla</button>
+      <p id="calcStatus" class="text-sm"></p>
+    </section>
+
+    <!-- Nəticə -->
+    <section id="resultSection" class="card space-y-3 hidden">
+      <h2 class="text-xl font-bold">Nəticə</h2>
+      <div id="resultBody" class="space-y-3"></div>
+      <button id="sendBtn" class="btn btn-slate w-full hidden" type="button">📨 Nəticəni söhbətə göndər</button>
+      <p id="sendStatus" class="text-sm"></p>
+    </section>
+  </div>
+
 <script>
-  // 1. Добавьте эту функцию в ваш существующий <script>
-  async function compressImage(file, maxW = 800, quality = 0.7) {
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const scale = Math.min(1, maxW / bitmap.width);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
-    return new File([blob], 'receipt.jpg', { type: 'image/jpeg' });
+(function () {
+  "use strict";
+
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+  var tgUserId = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user.id : null;
+
+  var state = {
+    participants: ["Əli", "Dost"],
+    items: [],
+    lastResult: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
-  // 2. Там, где у вас сейчас отправляется фото на /api/parse,
-  //    замените исходный file на сжатый:
-  //
-  //    const small = await compressImage(file);
-  //    const fd = new FormData();
-  //    fd.append('file', small);   // имя поля как у вас сейчас
-  //    const res = await fetch('/api/parse', { method: 'POST', body: fd });
+  function money(n) { return (Math.round((Number(n) || 0) * 100) / 100).toFixed(2); }
+
+  function setMsg(el, text, kind) {
+    el.textContent = text || "";
+    el.className = "text-sm " + (kind === "error" ? "text-red-400" : kind === "ok" ? "text-green-400" : "text-slate-300");
+  }
+
+  function startTimer(el, label) {
+    var started = Date.now();
+    function tick() {
+      var sec = Math.floor((Date.now() - started) / 1000);
+      setMsg(el, "⏳ " + label + " " + sec + " san...", "info");
+    }
+    tick();
+    var id = setInterval(tick, 500);
+    return function stop() { clearInterval(id); };
+  }
+
+  async function readJson(res) {
+    try { return await res.json(); } catch (e) { return {}; }
+  }
+
+  function errorText(data, fallback) {
+    if (!data) return fallback;
+    var d = data.detail;
+    if (typeof d === "string" && d) return d;
+    if (Array.isArray(d) && d.length) return fallback;
+    return fallback;
+  }
+
+  /* ---------- Şəkil sıxışdırma ---------- */
+  function compressImage(file, maxW, quality) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var scale = Math.min(1, maxW / img.naturalWidth);
+          var w = Math.max(1, Math.round(img.naturalWidth * scale));
+          var h = Math.max(1, Math.round(img.naturalHeight * scale));
+          var canvas = document.createElement("canvas");
+          canvas.width = w; canvas.height = h;
+          var ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          canvas.toBlob(function (blob) {
+            URL.revokeObjectURL(url);
+            if (!blob) { reject(new Error("compress")); return; }
+            resolve(blob);
+          }, "image/jpeg", quality);
+        } catch (e) { URL.revokeObjectURL(url); reject(e); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("load")); };
+      img.src = url;
+    });
+  }
+
+  /* ---------- İştirakçılar ---------- */
+  function renderParticipants() {
+    var box = $("participantList");
+    box.innerHTML = state.participants.map(function (name, i) {
+      return '<span class="chip active inline-flex items-center gap-2">' + escapeHtml(name) +
+        ' <button type="button" data-remove="' + i + '" aria-label="Sil" class="font-bold">×</button></span>';
+    }).join("");
+  }
+
+  function addParticipant() {
+    var input = $("participantInput");
+    var name = input.value.trim();
+    if (!name) return;
+    var exists = state.participants.some(function (p) { return p.toLowerCase() === name.toLowerCase(); });
+    if (!exists) state.participants.push(name);
+    input.value = "";
+    renderParticipants();
+    renderItems();
+  }
+
+  /* ---------- Təamlar ---------- */
+  function baseName(entry) {
+    return entry.replace(/\s*\(\s*[\d.,]+\s*\)\s*$/, "").trim();
+  }
+
+  function assignedEntries(str) {
+    return String(str || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
+  function assignedNames(str) {
+    return assignedEntries(str).map(baseName).map(function (n) { return n.toLowerCase(); });
+  }
+
+  function toggleName(item, name) {
+    var entries = assignedEntries(item.assigned_to);
+    var idx = -1;
+    for (var i = 0; i < entries.length; i++) {
+      if (baseName(entries[i]).toLowerCase() === name.toLowerCase()) { idx = i; break; }
+    }
+    if (idx >= 0) entries.splice(idx, 1); else entries.push(name);
+    item.assigned_to = entries.join(", ");
+  }
+
+  function toggleAll(item) {
+    var names = assignedNames(item.assigned_to);
+    var all = state.participants.length > 0 && state.participants.every(function (p) {
+      return names.indexOf(p.toLowerCase()) >= 0;
+    });
+    item.assigned_to = all ? "" : state.participants.join(", ");
+  }
+
+  function itemCardHtml(item, idx) {
+    var names = assignedNames(item.assigned_to);
+    var chips = state.participants.map(function (p) {
+      var active = names.indexOf(p.toLowerCase()) >= 0;
+      return '<button type="button" class="chip' + (active ? " active" : "") + '" data-chip="' + escapeHtml(p) + '">' + escapeHtml(p) + '</button>';
+    }).join("");
+    return '' +
+      '<div class="rounded-2xl border border-slate-600 p-3 space-y-3" data-idx="' + idx + '">' +
+        '<div class="flex gap-2">' +
+          '<input class="field f-name" type="text" value="' + escapeHtml(item.name) + '" placeholder="Təamın adı" />' +
+          '<button type="button" class="btn btn-slate" data-del="1" aria-label="Sil">🗑</button>' +
+        '</div>' +
+        '<div class="grid grid-cols-2 gap-2">' +
+          '<label class="block text-xs text-slate-400">Porsiya sayı' +
+            '<input class="field mt-1 f-qty" type="number" step="0.5" min="0" inputmode="decimal" value="' + escapeHtml(item.quantity) + '" /></label>' +
+          '<label class="block text-xs text-slate-400">1 porsiyanın qiyməti' +
+            '<input class="field mt-1 f-price" type="number" step="0.01" min="0" inputmode="decimal" value="' + escapeHtml(item.unit_price) + '" /></label>' +
+        '</div>' +
+        '<div class="text-xs text-slate-400">Sətir cəmi: <span class="row-total text-slate-200 font-semibold">' + money(item.quantity * item.unit_price) + '</span></div>' +
+        '<div class="flex flex-wrap gap-2">' + chips +
+          '<button type="button" class="chip" data-all="1">Hamı</button></div>' +
+        '<input class="field f-assigned" type="text" value="' + escapeHtml(item.assigned_to) + '" placeholder="Əli, Murad və ya Əli (2), Murad (1)" />' +
+      '</div>';
+  }
+
+  function renderItems() {
+    $("itemsList").innerHTML = state.items.map(itemCardHtml).join("");
+    $("itemsSection").classList.toggle("hidden", state.items.length === 0 && !state.touched);
+  }
+
+  function refreshCard(card, item) {
+    var names = assignedNames(item.assigned_to);
+    var chips = card.querySelectorAll("[data-chip]");
+    for (var i = 0; i < chips.length; i++) {
+      var n = chips[i].getAttribute("data-chip").toLowerCase();
+      chips[i].classList.toggle("active", names.indexOf(n) >= 0);
+    }
+    card.querySelector(".f-assigned").value = item.assigned_to;
+  }
+
+  function nextId() {
+    var max = 0;
+    state.items.forEach(function (it) { if (it.id > max) max = it.id; });
+    return max + 1;
+  }
+
+  function addEmptyItem() {
+    state.touched = true;
+    state.items.push({ id: nextId(), name: "", quantity: 1, unit_price: 0, assigned_to: "" });
+    renderItems();
+  }
+
+  function onItemsInput(e) {
+    var card = e.target.closest("[data-idx]");
+    if (!card) return;
+    var item = state.items[Number(card.getAttribute("data-idx"))];
+    if (!item) return;
+    var cl = e.target.classList;
+    if (cl.contains("f-name")) item.name = e.target.value;
+    else if (cl.contains("f-qty")) item.quantity = parseFloat(e.target.value) || 0;
+    else if (cl.contains("f-price")) item.unit_price = parseFloat(e.target.value) || 0;
+    else if (cl.contains("f-assigned")) {
+      item.assigned_to = e.target.value;
+      var names = assignedNames(item.assigned_to);
+      var chips = card.querySelectorAll("[data-chip]");
+      for (var i = 0; i < chips.length; i++) {
+        chips[i].classList.toggle("active", names.indexOf(chips[i].getAttribute("data-chip").toLowerCase()) >= 0);
+      }
+    }
+    card.querySelector(".row-total").textContent = money(item.quantity * item.unit_price);
+  }
+
+  function onItemsClick(e) {
+    var card = e.target.closest("[data-idx]");
+    if (!card) return;
+    var idx = Number(card.getAttribute("data-idx"));
+    var item = state.items[idx];
+    if (!item) return;
+    if (e.target.closest("[data-del]")) {
+      state.items.splice(idx, 1);
+      renderItems();
+      return;
+    }
+    var chip = e.target.closest("[data-chip]");
+    if (chip) {
+      toggleName(item, chip.getAttribute("data-chip"));
+      refreshCard(card, item);
+      return;
+    }
+    if (e.target.closest("[data-all]")) {
+      toggleAll(item);
+      refreshCard(card, item);
+    }
+  }
+
+  /* ---------- Çekin tətbiqi ---------- */
+  function applyReceipt(data) {
+    var items = (data && data.items) || [];
+    state.items = items.map(function (it, i) {
+      return {
+        id: Number(it.id) || (i + 1),
+        name: String(it.name || ""),
+        quantity: Number(it.quantity) || 1,
+        unit_price: Number(it.unit_price) || 0,
+        assigned_to: String(it.assigned_to || "")
+      };
+    });
+    state.touched = true;
+    $("currencyInput").value = String((data && data.currency) || "AZN").toUpperCase();
+    $("serviceFee").value = Number((data && data.service_fee_percent) || 0);
+    $("resultSection").classList.add("hidden");
+    renderItems();
+  }
+
+  async function handleFile(file) {
+    if (!file) return;
+    var previewUrl = URL.createObjectURL(file);
+    $("previewImg").src = previewUrl;
+    $("previewBox").classList.remove("hidden");
+    $("cameraBtn").disabled = true;
+    $("galleryBtn").disabled = true;
+    var stop = startTimer($("parseStatus"), "Çek oxunur, gözləyin:");
+    var timeoutId = null;
+    try {
+      var blob = await compressImage(file, 800, 0.7);
+      var fd = new FormData();
+      fd.append("file", blob, "receipt.jpg");
+      var ctrl = new AbortController();
+      timeoutId = setTimeout(function () { ctrl.abort(); }, 55000);
+      var res = await fetch("/api/parse", { method: "POST", body: fd, signal: ctrl.signal });
+      var data = await readJson(res);
+      if (!res.ok) {
+        throw new Error(errorText(data, "Çek tanınmadı. Bir az sonra yenidən cəhd edin."));
+      }
+      if (!data.items || data.items.length === 0) {
+        stop();
+        setMsg($("parseStatus"), "⚠️ Çekdə heç bir təam tapılmadı. Daha aydın şəkil yükləyin.", "error");
+        return;
+      }
+      stop();
+      applyReceipt(data);
+      setMsg($("parseStatus"), "✅ Çek oxundu. İndi hər təamın qarşısında adları seçin.", "ok");
+    } catch (err) {
+      stop();
+      var msg = err && err.name === "AbortError"
+        ? "Gözləmə vaxtı bitdi (55 san). Yenidən cəhd edin."
+        : (err && err.message ? err.message : "Naməlum xəta");
+      setMsg($("parseStatus"), "❌ " + msg, "error");
+    } finally {
+      stop();
+      if (timeoutId) clearTimeout(timeoutId);
+      $("cameraBtn").disabled = false;
+      $("galleryBtn").disabled = false;
+      $("cameraInput").value = "";
+      $("galleryInput").value = "";
+    }
+  }
+
+  /* ---------- Hesablama ---------- */
+  function buildPayload() {
+    return {
+      items: state.items.map(function (it) {
+        return {
+          id: it.id,
+          name: it.name.trim() || ("Təam " + it.id),
+          quantity: it.quantity,
+          unit_price: it.unit_price,
+          assigned_to: it.assigned_to.trim()
+        };
+      }),
+      service_fee_percent: parseFloat($("serviceFee").value) || 0,
+      currency: ($("currencyInput").value || "AZN").trim().toUpperCase() || "AZN",
+      participants: state.participants.slice(),
+      telegram_user_id: tgUserId
+    };
+  }
+
+  function renderResult(data) {
+    var box = $("resultBody");
+    state.lastResult = null;
+    $("sendBtn").classList.add("hidden");
+    if (data && data.status === "success") {
+      state.lastResult = data;
+      var cur = escapeHtml(data.currency || "AZN");
+      var html = (data.people || []).filter(function (p) { return p.items && p.items.length; }).map(function (p) {
+        var rows = p.items.map(function (r) {
+          return '<div class="flex justify-between text-sm text-slate-300"><span>' + escapeHtml(r.label) + '</span><span>' + money(r.amount) + '</span></div>';
+        }).join("");
+        return '<div class="rounded-2xl border border-slate-600 p-3 space-y-2">' +
+          '<div class="flex justify-between font-bold"><span>' + escapeHtml(p.name) + '</span><span>' + money(p.total) + ' ' + cur + '</span></div>' +
+          rows +
+          '<div class="flex justify-between text-xs text-slate-400"><span>Servis haqqı / ƏDV</span><span>' + money(p.service_fee) + '</span></div>' +
+          '</div>';
+      }).join("");
+      html += '<div class="flex justify-between text-lg font-extrabold pt-2"><span>Cəmi</span><span>' + money(data.grand_total) + ' ' + cur + '</span></div>';
+      box.innerHTML = html;
+      if (tgUserId) $("sendBtn").classList.remove("hidden");
+    } else {
+      var msg = (data && data.message) ? data.message : "Hesablamanı tamamlamaq mümkün olmadı.";
+      box.innerHTML = '<div class="rounded-2xl border border-amber-500 text-amber-300 p-3 text-sm whitespace-pre-wrap">' + escapeHtml(msg) + '</div>';
+    }
+    $("resultSection").classList.remove("hidden");
+    $("resultSection").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function calculate() {
+    if (state.items.length === 0) {
+      setMsg($("calcStatus"), "⚠️ Əvvəlcə çek yükləyin və ya təam əlavə edin.", "error");
+      return;
+    }
+    if (state.participants.length === 0) {
+      setMsg($("calcStatus"), "⚠️ Ən azı bir iştirakçı əlavə edin.", "error");
+      return;
+    }
+    $("calcBtn").disabled = true;
+    $("sendStatus").textContent = "";
+    var stop = startTimer($("calcStatus"), "Agent hesablayır:");
+    var timeoutId = null;
+    try {
+      var ctrl = new AbortController();
+      timeoutId = setTimeout(function () { ctrl.abort(); }, 55000);
+      var res = await fetch("/api/calculate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildPayload()),
+        signal: ctrl.signal
+      });
+      var data = await readJson(res);
+      if (!res.ok) {
+        throw new Error(errorText(data, "Hesablama zamanı xəta baş verdi. Bir az sonra yenidən cəhd edin."));
+      }
+      stop();
+      setMsg($("calcStatus"), "", "info");
+      renderResult(data);
+    } catch (err) {
+      stop();
+      var msg = err && err.name === "AbortError"
+        ? "Gözləmə vaxtı bitdi (55 san). Yenidən cəhd edin."
+        : (err && err.message ? err.message : "Naməlum xəta");
+      setMsg($("calcStatus"), "❌ " + msg, "error");
+    } finally {
+      stop();
+      if (timeoutId) clearTimeout(timeoutId);
+      $("calcBtn").disabled = false;
+    }
+  }
+
+  function summaryText(data) {
+    var cur = data.currency || "AZN";
+    var lines = ["🧾 Order-inator AI — hesab bölgüsü", ""];
+    (data.people || []).forEach(function (p) {
+      if (!p.items || !p.items.length) return;
+      lines.push("👤 " + p.name + ": " + money(p.total) + " " + cur);
+      p.items.forEach(function (r) { lines.push("   • " + r.label + " — " + money(r.amount)); });
+      lines.push("");
+    });
+    if (data.service_fee_percent > 0) lines.push("Servis haqqı / ƏDV: " + data.service_fee_percent + "%");
+    lines.push("Cəmi: " + money(data.grand_total) + " " + cur);
+    return lines.join("\n");
+  }
+
+  async function sendToChat() {
+    if (!state.lastResult || !tgUserId) return;
+    $("sendBtn").disabled = true;
+    setMsg($("sendStatus"), "⏳ Göndərilir...", "info");
+    try {
+      var res = await fetch("/api/send-to-chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegram_user_id: tgUserId, summary_text: summaryText(state.lastResult) })
+      });
+      var data = await readJson(res);
+      if (!res.ok) throw new Error(errorText(data, "Mesaj göndərilmədi."));
+      setMsg($("sendStatus"), "✅ Nəticə söhbətə göndərildi.", "ok");
+    } catch (err) {
+      setMsg($("sendStatus"), "❌ " + (err && err.message ? err.message : "Mesaj göndərilmədi."), "error");
+    } finally {
+      $("sendBtn").disabled = false;
+    }
+  }
+
+  /* ---------- Prefill (?prefill=<urlsafe_base64_json>) ---------- */
+  function loadPrefill() {
+    try {
+      var raw = new URLSearchParams(window.location.search).get("prefill");
+      if (!raw) return;
+      var b64 = raw.replace(/-/g, "+").replace(/_/g, "/").replace(/\s/g, "");
+      while (b64.length % 4) b64 += "=";
+      var bin = atob(b64);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      var json = new TextDecoder("utf-8").decode(bytes);
+      var data = JSON.parse(json);
+      if (data && data.items && data.items.length) {
+        applyReceipt(data);
+        setMsg($("parseStatus"), "✅ Çek söhbətdən yükləndi. Hər təamın qarşısında adları seçin.", "ok");
+      }
+    } catch (e) {
+      setMsg($("parseStatus"), "⚠️ Çekin məlumatlarını oxumaq mümkün olmadı. Şəkli yenidən yükləyin.", "error");
+    }
+  }
+
+  /* ---------- Hadisələr ---------- */
+  $("cameraBtn").addEventListener("click", function () { $("cameraInput").click(); });
+  $("galleryBtn").addEventListener("click", function () { $("galleryInput").click(); });
+  $("cameraInput").addEventListener("change", function (e) { handleFile(e.target.files[0]); });
+  $("galleryInput").addEventListener("change", function (e) { handleFile(e.target.files[0]); });
+  $("addParticipantBtn").addEventListener("click", addParticipant);
+  $("participantInput").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); addParticipant(); }
+  });
+  $("participantList").addEventListener("click", function (e) {
+    var btn = e.target.closest("[data-remove]");
+    if (!btn) return;
+    var idx = Number(btn.getAttribute("data-remove"));
+    var removed = state.participants.splice(idx, 1)[0];
+    if (removed) {
+      state.items.forEach(function (it) {
+        var rl = removed.toLowerCase();
+        it.assigned_to = assignedEntries(it.assigned_to).filter(function (en) {
+          return baseName(en).toLowerCase() !== rl;
+        }).join(", ");
+      });
+    }
+    renderParticipants();
+    renderItems();
+  });
+  $("itemsList").addEventListener("input", onItemsInput);
+  $("itemsList").addEventListener("click", onItemsClick);
+  $("addItemBtn").addEventListener("click", addEmptyItem);
+  $("calcBtn").addEventListener("click", calculate);
+  $("sendBtn").addEventListener("click", sendToChat);
+
+  renderParticipants();
+  loadPrefill();
+})();
 </script>
+</body>
+</html>
