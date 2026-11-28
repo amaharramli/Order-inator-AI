@@ -20,14 +20,30 @@
 <body class="p-4 max-w-lg mx-auto pb-20">
   <header class="mb-5">
     <h1 class="text-xl font-bold flex items-center gap-2">🧾 Order-inator AI</h1>
-    <p class="text-xs opacity-75 mt-1">Çekin şəklini yükləyin, dostlarınızı və kimin nə yediyini yazın — agent hər porsiyanı yoxlayacaq.</p>
+    <p class="text-xs opacity-75 mt-1">Çeki kamera ilə çəkin və ya yükləyin, dostlarınızı və kimin nə yediyini yazın — agent hər porsiyanı yoxlayacaq.</p>
   </header>
 
   <section class="card rounded-2xl p-4 mb-4 shadow">
-    <label class="block text-sm font-semibold mb-2">1. Çekin şəkli</label>
-    <input id="receiptFile" type="file" accept="image/*"
-      class="block w-full text-sm file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-emerald-600 file:text-white file:font-medium hover:file:bg-emerald-500 cursor-pointer" />
-    <div id="parseStatus" class="text-xs text-emerald-400 mt-2 hidden">⏳ Süni intellekt yeməkləri və qiymətləri oxuyur...</div>
+    <label class="block text-sm font-semibold mb-3">1. Çekin şəkli</label>
+
+    <input id="cameraInput" type="file" accept="image/*" capture="environment" class="hidden" />
+    <input id="galleryInput" type="file" accept="image/*" class="hidden" />
+
+    <div class="grid grid-cols-2 gap-2.5">
+      <button type="button" onclick="document.getElementById('cameraInput').click()"
+        class="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition">
+        📷 Kamera ilə çək
+      </button>
+      <button type="button" onclick="document.getElementById('galleryInput').click()"
+        class="flex items-center justify-center gap-1.5 bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold py-2.5 px-3 rounded-xl transition">
+        🖼️ Qalereyadan seç
+      </button>
+    </div>
+
+    <img id="receiptPreview" alt="Çek önizləməsi"
+      class="mt-3 max-h-44 w-full object-contain rounded-xl border border-slate-700 hidden" />
+
+    <div id="parseStatus" class="text-xs text-emerald-400 mt-2.5 hidden">⏳ Süni intellekt yeməkləri və qiymətləri oxuyur...</div>
   </section>
 
   <section id="itemsSection" class="card rounded-2xl p-4 mb-4 shadow hidden">
@@ -88,6 +104,37 @@
     ];
     let lastSummaryText = "";
 
+    function decodeBase64Utf8(urlSafeB64) {
+      const standardB64 = urlSafeB64.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = standardB64.length % 4;
+      const padded = pad ? standardB64 + "=".repeat(4 - pad) : standardB64;
+      const binary = atob(padded);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const prefillParam = new URLSearchParams(window.location.search).get("prefill");
+      if (!prefillParam) return;
+      try {
+        const data = JSON.parse(decodeBase64Utf8(prefillParam));
+        items = data.items || [];
+        currency = data.currency || "AZN";
+        document.getElementById("serviceFee").value = data.service_fee_percent || 0;
+
+        renderItems();
+        renderPeople();
+        document.getElementById("itemsSection").classList.remove("hidden");
+        document.getElementById("peopleSection").classList.remove("hidden");
+
+        const status = document.getElementById("parseStatus");
+        status.textContent = `✅ Telegram-dan göndərilən çek yükləndi (${items.length} təam). İndi iştirakçıları qeyd edin.`;
+        status.classList.remove("hidden");
+      } catch (e) {
+        console.error("Prefill parse error:", e);
+      }
+    });
+
     function compressImage(file, maxWidth = 1280, quality = 0.8) {
       return new Promise((resolve) => {
         const img = new Image();
@@ -103,9 +150,12 @@
       });
     }
 
-    document.getElementById("receiptFile").addEventListener("change", async (e) => {
-      const file = e.target.files[0];
+    async function handleFileSelected(file) {
       if (!file) return;
+
+      const preview = document.getElementById("receiptPreview");
+      preview.src = URL.createObjectURL(file);
+      preview.classList.remove("hidden");
 
       const status = document.getElementById("parseStatus");
       status.textContent = "⏳ Süni intellekt çeki təhlil edir və təamları ayırır...";
@@ -138,7 +188,10 @@
       } catch (err) {
         status.textContent = "❌ " + err.message;
       }
-    });
+    }
+
+    document.getElementById("cameraInput").addEventListener("change", (e) => handleFileSelected(e.target.files[0]));
+    document.getElementById("galleryInput").addEventListener("change", (e) => handleFileSelected(e.target.files[0]));
 
     function renderItems() {
       const container = document.getElementById("itemsList");
