@@ -20,7 +20,7 @@
 <body class="p-4 max-w-lg mx-auto pb-20">
   <header class="mb-5">
     <h1 class="text-xl font-bold flex items-center gap-2">🧾 Order-inator AI</h1>
-    <p class="text-xs opacity-75 mt-1">Çeki çəkin və ya yükləyin, sonra hər təamın yanındakı xanada kimin yediyini seçin — agent bütün porsiyaları AZN ilə hesablayacaq.</p>
+    <p class="text-xs opacity-75 mt-1">Çeki çəkin və ya yükləyin, sonra hər təamın yanındakı xanada kimin yediyini seçin — agent bütün porsiyaları dəqiq hesablayacaq.</p>
   </header>
 
   <section class="card rounded-2xl p-4 mb-4 shadow">
@@ -70,10 +70,17 @@
 
     <div id="itemsList" class="space-y-3"></div>
 
-    <div class="mt-4 pt-3 border-t border-slate-700 flex items-center justify-between gap-2">
-      <label class="text-xs opacity-80">Servis haqqı / ƏDV (%):</label>
-      <input id="serviceFee" type="number" step="0.5" value="0"
-        class="w-20 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1 text-right text-sm" />
+    <div class="mt-4 pt-3 border-t border-slate-700 space-y-2.5">
+      <div class="flex items-center justify-between gap-2">
+        <label class="text-xs opacity-80">Valyuta:</label>
+        <input id="currencyInput" type="text" value="AZN" oninput="updateCurrency(this.value)"
+          class="w-20 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1 text-right text-xs font-semibold uppercase" />
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <label class="text-xs opacity-80">Servis haqqı / ƏDV (%):</label>
+        <input id="serviceFee" type="number" step="0.5" value="0"
+          class="w-20 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1 text-right text-sm" />
+      </div>
     </div>
 
     <button id="calcBtn" type="button" onclick="calculateSplit()"
@@ -89,7 +96,7 @@
 
   <section id="resultSection" class="card rounded-2xl p-4 shadow hidden">
     <div class="flex justify-between items-center mb-3">
-      <h2 class="text-base font-bold text-emerald-400">Yekun hesablama (AZN)</h2>
+      <h2 id="resultTitle" class="text-base font-bold text-emerald-400">Yekun hesablama (AZN)</h2>
       <span id="grandTotalBadge" class="text-xs bg-emerald-900/60 text-emerald-300 px-2.5 py-1 rounded-full"></span>
     </div>
     <div id="resultList" class="space-y-3"></div>
@@ -106,7 +113,7 @@
     if (tg) tg.expand();
 
     let items = [];
-    const currency = "AZN";
+    let currency = "AZN";
     let participants = ["Əli", "Dost"];
     let lastSummaryText = "";
 
@@ -116,6 +123,19 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function setCurrencyState(val) {
+      const cleaned = String(val || "").trim().toUpperCase();
+      currency = cleaned || "AZN";
+      document.getElementById("currencyInput").value = currency;
+      document.getElementById("calcBtn").textContent = `Porsiyaları yoxla və hesabla (${currency})`;
+    }
+
+    function updateCurrency(val) {
+      currency = String(val || "").trim().toUpperCase() || "AZN";
+      document.getElementById("calcBtn").textContent = `Porsiyaları yoxla və hesabla (${currency})`;
+      renderItems();
     }
 
     function decodeBase64Utf8(urlSafeB64) {
@@ -133,6 +153,7 @@
       try {
         const data = JSON.parse(decodeBase64Utf8(prefillParam));
         items = (data.items || []).map(it => ({ ...it, assigned_to: it.assigned_to || "" }));
+        setCurrencyState(data.currency || "AZN");
         document.getElementById("serviceFee").value = data.service_fee_percent || 0;
 
         renderParticipants();
@@ -140,14 +161,14 @@
         document.getElementById("itemsSection").classList.remove("hidden");
 
         const status = document.getElementById("parseStatus");
-        status.textContent = `✅ Telegram-dan göndərilən çek yükləndi (${items.length} təam). Hər təamın yanında adları seçin.`;
+        status.textContent = `✅ Telegram-dan göndərilən çek yükləndi (${items.length} təam, ${currency}). Hər təamın yanında adları seçin.`;
         status.classList.remove("hidden");
       } catch (e) {
         console.error("Prefill parse error:", e);
       }
     });
 
-    function compressImage(file, maxWidth = 1024, quality = 0.75) {
+    function compressImage(file, maxWidth = 800, quality = 0.7) {
       return new Promise((resolve) => {
         const img = new Image();
         img.onload = () => {
@@ -180,7 +201,7 @@
       }, 1000);
 
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
+      const timeoutId = setTimeout(() => controller.abort(), 55000);
 
       try {
         const compressed = await compressImage(file);
@@ -202,15 +223,16 @@
         if (!res.ok) throw new Error(data.detail || "Server xətası");
 
         items = (data.items || []).map(it => ({ ...it, assigned_to: "" }));
+        setCurrencyState(data.currency || "AZN");
         document.getElementById("serviceFee").value = data.service_fee_percent || 0;
 
         renderParticipants();
         renderItems();
         document.getElementById("itemsSection").classList.remove("hidden");
-        status.textContent = `✅ Tanınan təam sayı: ${items.length} (${seconds} san.)`;
+        status.textContent = `✅ Tanınan təam sayı: ${items.length} | Valyuta: ${currency} (${seconds} san.)`;
       } catch (err) {
         if (err.name === "AbortError") {
-          status.textContent = "❌ Gözləmə müddəti bitdi (30 san.). Zəhmət olmasa yenidən cəhd edin.";
+          status.textContent = "❌ Gözləmə müddəti bitdi (55 san.). Zəhmət olmasa yenidən cəhd edin.";
         } else {
           status.textContent = "❌ " + err.message;
         }
@@ -303,8 +325,8 @@
                 class="w-12 bg-slate-900 border border-slate-700 rounded px-1 py-1 text-center" title="Porsiya sayı" />
               <span class="opacity-60">×</span>
               <input type="number" step="0.01" value="${item.unit_price}" onchange="items[${idx}].unit_price = parseFloat(this.value)"
-                class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right" title="1 porsiya (AZN)" />
-              <span class="font-semibold text-emerald-400">AZN</span>
+                class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right" title="1 porsiya (${escapeHtml(currency)})" />
+              <span class="font-semibold text-emerald-400">${escapeHtml(currency)}</span>
               <button type="button" onclick="removeItem(${idx})" class="opacity-50 hover:opacity-100 pl-1" title="Sil">✕</button>
             </div>
 
@@ -351,7 +373,7 @@
         const payload = {
           items,
           service_fee_percent: parseFloat(document.getElementById("serviceFee").value) || 0,
-          currency: "AZN",
+          currency,
           participants,
           telegram_user_id: tg?.initDataUnsafe?.user?.id || null
         };
@@ -386,29 +408,31 @@
         alert("Xəta: " + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "Porsiyaları yoxla və hesabla (AZN)";
+        btn.textContent = `Porsiyaları yoxla və hesabla (${currency})`;
       }
     }
 
     function renderResults(data) {
+      const cur = data.currency || currency || "AZN";
       const list = document.getElementById("resultList");
+      document.getElementById("resultTitle").textContent = `Yekun hesablama (${cur})`;
       document.getElementById("grandTotalBadge").textContent =
-        `Cəmi: ${data.grand_total} AZN (+${data.service_fee_percent}%)`;
+        `Cəmi: ${data.grand_total} ${cur} (+${data.service_fee_percent}%)`;
 
       let textLines = [`🧾 Çek üzrə yekun hesab (+${data.service_fee_percent}% servis haqqı daxil):\n`];
 
       list.innerHTML = data.people.map(p => {
-        const itemsHtml = p.items.map(i => `<li>• ${escapeHtml(i.label)}: ${i.amount} AZN</li>`).join("");
-        textLines.push(`👤 ${p.name}: ${p.total} AZN (təamlar: ${p.subtotal} + servis: ${p.service_fee})`);
+        const itemsHtml = p.items.map(i => `<li>• ${escapeHtml(i.label)}: ${i.amount} ${cur}</li>`).join("");
+        textLines.push(`👤 ${p.name}: ${p.total} ${cur} (təamlar: ${p.subtotal} + servis: ${p.service_fee})`);
         return `
           <div class="bg-slate-800/90 border border-slate-700 rounded-xl p-3">
             <div class="flex justify-between font-bold text-sm">
               <span>${escapeHtml(p.name)}</span>
-              <span class="text-emerald-400">${p.total} AZN</span>
+              <span class="text-emerald-400">${p.total} ${cur}</span>
             </div>
             <ul class="text-xs opacity-80 mt-1.5 space-y-0.5">${itemsHtml}</ul>
             <div class="text-[11px] opacity-60 mt-1.5">
-              Təamlar: ${p.subtotal} + servis haqqı (${data.service_fee_percent}%): ${p.service_fee} AZN
+              Təamlar: ${p.subtotal} + servis haqqı (${data.service_fee_percent}%): ${p.service_fee} ${cur}
             </div>
           </div>
         `;
