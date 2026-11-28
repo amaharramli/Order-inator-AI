@@ -17,7 +17,7 @@ load_dotenv()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator-git-main-daenbyyy.vercel.app")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 dp = Dispatcher()
@@ -108,7 +108,7 @@ def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
 
 @app.get("/")
 async def serve_webapp():
-    return FileResponse(os.path.join(BASE_DIR, "index.html"))
+    return FileResponse(os.path.join(BASE_DIR, "templates", "index.html"))
 
 
 @app.post("/api/webhook")
