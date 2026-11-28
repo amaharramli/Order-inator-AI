@@ -26,6 +26,18 @@ client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 dp = Dispatcher()
 
 
+class ExtractedItem(BaseModel):
+    id: int
+    name: str
+    quantity: float = Field(default=1.0)
+    unit_price: float
+
+
+class ExtractedReceipt(BaseModel):
+    items: List[ExtractedItem]
+    service_fee_percent: float = Field(default=0.0)
+
+
 class ReceiptItem(BaseModel):
     id: int
     name: str
@@ -53,49 +65,39 @@ class SendToChatRequest(BaseModel):
     summary_text: str
 
 
-def _generate_fast(contents, config_kwargs: dict):
-    try:
-        return client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=contents,
-            config=types.GenerateContentConfig(
-                **config_kwargs,
-                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
-            ),
-        )
-    except Exception as exc:
-        if "thinking" in str(exc).lower():
-            return client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=contents,
-                config=types.GenerateContentConfig(**config_kwargs),
-            )
-        raise
-
-
 def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
-    response = _generate_fast(
+    response = client.models.generate_content(
+        model="gemini-3.8-flash",
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
-                "Çekdəki yemək və içkiləri JSON kimi çıxar. Valyuta həmişə AZN (manat) olmalıdır. "
+                "Çekdəki yemək və içkiləri JSON kimi çıxar. "
                 "Çoxlu porsiya varsa (məs: 'Düyü 4x20.00'), quantity=4, unit_price=5.00 (1 porsiya qiyməti) yaz. "
                 "'Cəmi', 'Subtotal', 'Vergi', 'Servis' sətirlərini items-ə salma; "
-                "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. "
-                "id 1-dən başlasın, assigned_to sahəsini boş string '' saxla."
+                "servis/ƏDV faizi varsa service_fee_percent sahəsinə yaz. id 1-dən başlasın."
             ),
         ],
-        config_kwargs={
-            "response_mime_type": "application/json",
-            "response_schema": ParsedReceipt,
-            "temperature": 0.1,
-        },
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ExtractedReceipt,
+            temperature=0.1,
+        ),
     )
-    parsed = ParsedReceipt.model_validate_json(response.text)
-    parsed.currency = "AZN"
-    for item in parsed.items:
-        item.assigned_to = ""
-    return parsed
+    extracted = ExtractedReceipt.model_validate_json(response.text)
+    return ParsedReceipt(
+        items=[
+            ReceiptItem(
+                id=i.id,
+                name=i.name,
+                quantity=i.quantity,
+                unit_price=i.unit_price,
+                assigned_to="",
+            )
+            for i in extracted.items
+        ],
+        service_fee_percent=extracted.service_fee_percent,
+        currency="AZN",
+    )
 
 
 @dp.message(CommandStart())
@@ -407,15 +409,17 @@ async def calculate_split_endpoint(req: CalculateRequest):
     )
 
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_payload)])]
-    config_kwargs = {
-        "system_instruction": system_prompt,
-        "tools": [audit_portions, calculate_final_split],
-        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
-        "temperature": 0.0,
-    }
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        tools=[audit_portions, calculate_final_split],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        temperature=0.0,
+    )
 
     for _ in range(4):
-        response = _generate_fast(contents=contents, config_kwargs=config_kwargs)
+        response = client.models.generate_content(
+            model="gemini-3.8-flash", contents=contents, config=config
+        )
         if not response.function_calls:
             if final_result:
                 return final_result
