@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+import time
 import urllib.parse
 from typing import List, Optional
 
@@ -24,6 +25,12 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://order-inator.vercel.app")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 dp = Dispatcher()
+
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+    "gemini-2.5-flash",
+]
 
 
 class ExtractedItem(BaseModel):
@@ -66,9 +73,33 @@ class SendToChatRequest(BaseModel):
     summary_text: str
 
 
+def _call_gemini_with_fallback(contents, config):
+    last_err = None
+    for model_name in FALLBACK_MODELS:
+        for _ in range(2):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_err = exc
+                err_str = str(exc)
+                if (
+                    "503" in err_str
+                    or "429" in err_str
+                    or "UNAVAILABLE" in err_str
+                    or "NOT_FOUND" in err_str
+                ):
+                    time.sleep(0.5)
+                    continue
+                raise
+    raise last_err
+
+
 def extract_receipt_items(image_bytes: bytes, mime_type: str) -> ParsedReceipt:
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
+    response = _call_gemini_with_fallback(
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             (
@@ -424,9 +455,7 @@ async def calculate_split_endpoint(req: CalculateRequest):
     )
 
     for _ in range(4):
-        response = client.models.generate_content(
-            model="gemini-3.8-flash", contents=contents, config=config
-        )
+        response = _call_gemini_with_fallback(contents=contents, config=config)
         if not response.function_calls:
             if final_result:
                 return final_result
