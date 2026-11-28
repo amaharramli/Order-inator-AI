@@ -1,11 +1,5 @@
 {
   "functions": {
-    "api/index.py": {
-      "maxDuration": 60,
-      "includeFiles": "templates/**"
-    }
-  },
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index" }
-  ]
+    "api/index.py": { "maxDuration": 60 }
+  }
 }
